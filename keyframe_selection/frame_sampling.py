@@ -13,6 +13,12 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from .akfs_spec import (
+    AKFSSpecConfig,
+    compute_normalized_grayscale_histogram,
+    select_adaptive_candidates,
+    symmetric_chi_square_distance,
+)
 from .config import FrameSamplingConfig
 from .types import FrameBatch, FrameData
 from .utils.threading_env import get_last_configured_num_threads
@@ -77,7 +83,14 @@ class FrameSampler:
             )
             
             # Calculate frame interval (pre-compute to avoid repeated operations)
-            frame_interval = max(1, int(source_fps / self.config.fps)) if self.config.fps > 0 else 1
+            if self.config.use_spec_adaptive:
+                frame_interval = (
+                    max(1, int(round(source_fps / self.config.fps)))
+                    if self.config.fps > 0 and source_fps > 0
+                    else 1
+                )
+            else:
+                frame_interval = max(1, int(source_fps / self.config.fps)) if self.config.fps > 0 else 1
             
             logger.info(
                 f"Sampling at {self.config.fps} FPS (every {frame_interval} frames)"
@@ -89,7 +102,11 @@ class FrameSampler:
                 output_dir.mkdir(parents=True, exist_ok=True)
             
             frames: List[FrameData] = []
-            prev_frame = None if self.config.adaptive else False  # False = disabled
+            prev_frame = None if (self.config.adaptive and not self.config.use_spec_adaptive) else False
+            last_accepted_hist = None
+            last_seen_idx = -1
+            last_seen_frame = None
+            last_was_sampled = False
             frame_idx = 0
             saved_idx = 0
             inv_source_fps = 1.0 / source_fps if source_fps > 0 else 0.0  # Pre-compute
@@ -98,22 +115,47 @@ class FrameSampler:
                 while True:
                     ret, frame = cap.read()
                     if not ret:
+                        if self.config.fail_on_decode_error and total_frames > 0 and frame_idx < total_frames:
+                            raise ValueError(
+                                f"Decode failure at source frame index {frame_idx} of {total_frames}; "
+                                "no silent index shifting permitted."
+                            )
                         break
-                    
-                    # Check if we should sample this frame
+
+                    last_seen_idx = frame_idx
+                    last_seen_frame = frame
+                    last_was_sampled = False
                     should_sample = False
-                    
-                    # Adaptive sampling: detect scene changes (only if enabled)
-                    if prev_frame is not False and prev_frame is not None:
-                        change_score = self._compute_frame_difference(prev_frame, frame)
-                        if change_score > self.config.adaptive_threshold:
+
+                    if self.config.use_spec_adaptive:
+                        cur_hist = compute_normalized_grayscale_histogram(frame, bins=self.config.hist_bins)
+                        if frame_idx == 0:
+                            should_sample = True
+                        else:
+                            d_i = symmetric_chi_square_distance(
+                                last_accepted_hist,  # type: ignore[arg-type]
+                                cur_hist,
+                                epsilon=self.config.epsilon,
+                            )
+                            is_grid = (frame_idx % frame_interval) == 0
+                            is_change = d_i >= self.config.adaptive_threshold
+                            if is_grid or is_change:
+                                should_sample = True
+                        if should_sample:
+                            last_accepted_hist = cur_hist
+                    else:
+                        # Adaptive sampling: detect scene changes (only if enabled)
+                        if prev_frame is not False and prev_frame is not None:
+                            change_score = self._compute_frame_difference(prev_frame, frame)
+                            if change_score > self.config.adaptive_threshold:
+                                should_sample = True
+                        
+                        # Fixed FPS sampling
+                        if frame_idx % frame_interval == 0:
                             should_sample = True
                     
-                    # Fixed FPS sampling
-                    if frame_idx % frame_interval == 0:
-                        should_sample = True
-                    
                     if should_sample:
+                        last_was_sampled = True
                         timestamp = frame_idx * inv_source_fps
                         
                         # Save to disk if requested
@@ -142,10 +184,38 @@ class FrameSampler:
                             )
                         saved_idx += 1
                     
-                    # Only store prev_frame if adaptive mode is enabled
+                    # Only store prev_frame if legacy adaptive mode is enabled
                     if prev_frame is not False:
                         prev_frame = frame
                     frame_idx += 1
+
+                if (
+                    self.config.always_include_first_and_last
+                    and last_seen_frame is not None
+                    and not last_was_sampled
+                ):
+                    timestamp = last_seen_idx * inv_source_fps
+                    frame_path = None
+                    if output_dir is not None:
+                        frame_path = output_dir / f"frame_{saved_idx:04d}.{self.config.output_format}"
+                        self._save_frame(last_seen_frame, frame_path)
+                        frames.append(
+                            FrameData(
+                                image=None,
+                                timestamp=timestamp,
+                                frame_index=last_seen_idx,
+                                path=frame_path,
+                            )
+                        )
+                    else:
+                        frames.append(
+                            FrameData(
+                                image=last_seen_frame,
+                                timestamp=timestamp,
+                                frame_index=last_seen_idx,
+                                path=None,
+                            )
+                        )
             
             logger.info(f"Extracted {len(frames)} frames")
             if (
@@ -286,6 +356,10 @@ class FrameSampler:
                         path = paths_list[i]
                         image = cv2.imread(str(path))
                         if image is None:
+                            if cfg.fail_on_decode_error:
+                                raise ValueError(
+                                    f"Decode failure at frame path {path}; no silent index shifting permitted."
+                                )
                             logger.warning(f"Could not load: {path}")
                             return
                         slots[i] = FrameData(
@@ -309,6 +383,10 @@ class FrameSampler:
                 for idx, path in enumerate(frame_paths):
                     image = cv2.imread(str(path))
                     if image is None:
+                        if cfg.fail_on_decode_error:
+                            raise ValueError(
+                                f"Decode failure at frame path {path}; no silent index shifting permitted."
+                            )
                         logger.warning(f"Could not load: {path}")
                         continue
                     frames.append(
@@ -327,6 +405,28 @@ class FrameSampler:
             video_duration=duration,
             source_fps=video_fps,
             source_path=frame_dir,
+        )
+
+    def sample_frame_batch(self, frame_batch: FrameBatch) -> FrameBatch:
+        """Apply spec adaptive candidate selection to an already-loaded FrameBatch (folder r=1)."""
+        if not self.config.use_spec_adaptive or len(frame_batch) == 0:
+            return frame_batch
+        spec_cfg = AKFSSpecConfig(
+            candidate_grid_fps=self.config.fps,
+            hist_bins=self.config.hist_bins,
+            hist_threshold=self.config.adaptive_threshold,
+            epsilon=self.config.epsilon,
+        )
+        cand_indices, _ = select_adaptive_candidates(
+            frame_batch.images,
+            source_fps=None,
+            config=spec_cfg,
+        )
+        return FrameBatch(
+            frames=[frame_batch.frames[i] for i in cand_indices],
+            video_duration=frame_batch.video_duration,
+            source_fps=frame_batch.source_fps,
+            source_path=frame_batch.source_path,
         )
     
     def _compute_frame_difference(

@@ -10,8 +10,9 @@ from typing import Optional, Tuple, cast
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.spatial.distance import pdist, squareform
 
+from dataclasses import asdict
+from .akfs_spec import AKFSSpecConfig, build_quality_dpp_kernel
 from .config import DPPKernelConfig
 from .types import DPPKernel, EmbeddingBatch
 from .pairwise_geometry import bottleneck_affinity_matrix, geometric_rbf_kernel
@@ -116,6 +117,30 @@ class DPPKernelBuilder:
         """
         embeddings = embedding_batch.effective_embeddings
         timestamps = embedding_batch.timestamps
+
+        if self.config.combine_method == "convex" or self.config.use_quality_scaling:
+            n = len(embeddings)
+            if embedding_batch.quality_scores is not None:
+                quality = np.asarray(embedding_batch.quality_scores, dtype=np.float64)
+            else:
+                quality = np.ones(n, dtype=np.float64)
+            spec_cfg = AKFSSpecConfig(
+                temporal_rho=self.config.sigma_t_ratio,
+                visual_weight=self.config.visual_weight,
+                temporal_weight=self.config.temporal_weight,
+                psd_eig_tolerance=self.config.psd_eig_tolerance,
+            )
+            ts = timestamps if (use_temporal and len(timestamps) == n) else None
+            S, L, diag = build_quality_dpp_kernel(embeddings, quality, timestamps=ts, config=spec_cfg)
+            return DPPKernel(
+                kernel=L,
+                feature_kernel=None,
+                temporal_kernel=None,
+                similarity_kernel=S,
+                sigma_f=diag.sigma_v,
+                sigma_t=self.config.sigma_t_ratio * diag.timestamp_range,
+                diagnostics=asdict(diag),
+            )
         
         if len(embeddings) == 0:
             return DPPKernel(
@@ -255,6 +280,8 @@ class DPPKernelBuilder:
             else:
                 sample = embeddings
             
+            from scipy.spatial.distance import pdist
+
             distances = pdist(sample, metric='euclidean')
             sigma_f = float(np.median(distances))
             sigma_f = max(sigma_f, 1e-6)  # Avoid zero
@@ -284,6 +311,8 @@ class DPPKernelBuilder:
             return self._build_feature_kernel_gpu(embeddings, sigma_f)
         
         # CPU implementation
+        from scipy.spatial.distance import pdist, squareform
+
         sq_distances = squareform(pdist(embeddings, metric='sqeuclidean'))
         kernel = np.exp(-sq_distances / (sigma_f ** 2))
         

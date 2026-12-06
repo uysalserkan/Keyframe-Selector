@@ -16,6 +16,11 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from .akfs_spec import (
+    AKFSSpecConfig,
+    aggregate_frame_geometry_scores,
+    compute_pair_geometry_score,
+)
 from .config import PairwiseGeometryConfig
 from .types import FrameBatch, FrameData
 from .utils.frame_image import load_frame_bgr
@@ -105,6 +110,20 @@ def _pair_inlier_ratio(
         logger.debug("Skipping geometry pair (load failed): %s", e)
         return 0.0
 
+    if cfg.use_lowe_ratio:
+        spec_cfg = AKFSSpecConfig(
+            orb_max_keypoints=cfg.n_features,
+            geometry_downscale=cfg.downscale,
+            lowe_ratio=cfg.ratio_test,
+            min_ratio_matches=cfg.min_ratio_matches,
+            min_ransac_inliers=cfg.min_ransac_inliers,
+            ransac_threshold_px=cfg.ransac_threshold,
+            ransac_confidence=cfg.ransac_confidence,
+            inlier_norm_cap=cfg.inlier_norm_cap,
+        )
+        a_j, _, _ = compute_pair_geometry_score(bgr_a, bgr_b, config=spec_cfg)
+        return a_j
+
     try:
         gray_a = cv2.cvtColor(bgr_a, cv2.COLOR_BGR2GRAY)
         gray_b = cv2.cvtColor(bgr_b, cv2.COLOR_BGR2GRAY)
@@ -150,6 +169,20 @@ def _pair_inlier_ratio(
     if pts1 is None or pts2 is None:
         return 0.0
 
+    if cfg.use_lowe_ratio:
+        spec_cfg = AKFSSpecConfig(
+            orb_max_keypoints=cfg.n_features,
+            geometry_downscale=cfg.downscale,
+            lowe_ratio=cfg.ratio_test,
+            min_ratio_matches=cfg.min_ratio_matches,
+            min_ransac_inliers=cfg.min_ransac_inliers,
+            ransac_threshold_px=cfg.ransac_threshold,
+            ransac_confidence=cfg.ransac_confidence,
+            inlier_norm_cap=cfg.inlier_norm_cap,
+        )
+        a_j, _, _ = compute_pair_geometry_score(bgr_a, bgr_b, config=spec_cfg)
+        return a_j
+
     try:
         F, mask = cv2.findFundamentalMat(
             pts1,
@@ -166,6 +199,14 @@ def _pair_inlier_ratio(
         return 0.0
     inliers = int(mask.ravel().sum())
     return float(inliers) / float(len(matches))
+
+
+def compute_frame_geometry_scores(
+    consecutive_scores: Sequence[float],
+    n_frames: int,
+) -> NDArray[np.float64]:
+    """Aggregate adjacent pair scores a_j into per-frame geometry scores g_i."""
+    return aggregate_frame_geometry_scores(consecutive_scores, n_frames)
 
 
 def bottleneck_affinity_matrix(n: int, consecutive_scores: NDArray[np.float64]) -> NDArray[np.float64]:

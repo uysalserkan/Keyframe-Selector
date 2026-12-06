@@ -37,6 +37,12 @@ class FrameSamplingConfig:
     # Parallel cv2.imread when loading a frame directory (see min_frames_for_parallel_load)
     parallel_load_frames: bool = True
     min_frames_for_parallel_load: int = 16
+    # Frozen AKFS spec adaptive sampling (L1 prob hist, symmetric chi2, last-accepted ref)
+    use_spec_adaptive: bool = False
+    hist_bins: int = 256
+    epsilon: float = 1e-10
+    always_include_first_and_last: bool = False
+    fail_on_decode_error: bool = False
 
 
 @dataclass
@@ -101,6 +107,9 @@ class TemporalAnalysisConfig:
     
     # GPU acceleration for delta computation
     use_gpu: bool = True
+    # Spec cosine temporal-change metric ("l2" legacy vs "cosine" AKFS spec)
+    metric: Literal["l2", "cosine"] = "l2"
+    epsilon: float = 1e-10
 
 
 @dataclass
@@ -129,6 +138,9 @@ class EntropyEstimatorConfig:
     # Boost K using mean pairwise geometry score (SfM proxy)
     use_geometry_k: bool = False
     geometry_k_weight: float = 0.35
+    # Spec 32-component marginal PCA entropy and rounded K
+    use_marginal_pca_entropy: bool = False
+    round_k: bool = False
 
 
 @dataclass
@@ -142,7 +154,7 @@ class DPPKernelConfig:
     sigma_t_ratio: float = 0.2
     
     # Kernel combination method
-    combine_method: Literal["hadamard", "additive"] = "hadamard"
+    combine_method: Literal["hadamard", "additive", "convex"] = "hadamard"
     
     # Use GPU for kernel computation
     use_gpu: bool = True
@@ -153,6 +165,12 @@ class DPPKernelConfig:
     alpha_semantic: float = 0.5
     # Bandwidth for geometric RBF (None = median heuristic on 1 - affinity)
     sigma_geometric: Optional[float] = None
+    # Spec convex visual/temporal fusion & quality sandwich L = diag(q) S diag(q)
+    visual_weight: float = 0.75
+    temporal_weight: float = 0.25
+    use_2sigma_sq: bool = False
+    psd_eig_tolerance: float = -1e-8
+    use_quality_scaling: bool = False
 
 
 @dataclass
@@ -221,6 +239,9 @@ class SelectorConfig:
     
     # Concatenate geometry point features to embeddings for K-means when True
     kmeans_fuse_geometry_features: bool = False
+    # Spec gap-aware Cholesky MAP + DP GapFill selector
+    use_spec_map: bool = False
+    logdet_tolerance: float = 1e-12
 
 
 @dataclass
@@ -238,6 +259,11 @@ class PairwiseGeometryConfig:
     parallel_pairs: bool = True
     # Use thread pool only when there are at least this many pairs
     min_pairs_for_parallel: int = 8
+    # Spec ORB + Lowe ratio test (knnMatch k=2) + F-RANSAC inlier cap
+    use_lowe_ratio: bool = False
+    min_ratio_matches: int = 20
+    min_ransac_inliers: int = 8
+    inlier_norm_cap: float = 100.0
 
 
 @dataclass
@@ -291,10 +317,12 @@ class PipelineConfig:
     use_entropy_k: bool = True
     use_temporal_kernel: bool = True
     
-    # Pipeline objective presets (semantic = default; geometric_sfm enables pairwise geometry)
-    pipeline_objective: Literal["semantic", "reconstruction", "geometric_sfm"] = "semantic"
+    # Pipeline objective presets (semantic = default; geometric_sfm enables pairwise geometry; akfs_spec = frozen spec)
+    pipeline_objective: Literal["semantic", "reconstruction", "geometric_sfm", "akfs_spec"] = "semantic"
     
     pairwise_geometry: PairwiseGeometryConfig = field(default_factory=PairwiseGeometryConfig)
+    quality_temporal_weight: float = 0.65
+    quality_geometry_weight: float = 0.35
     
     # Global settings
     random_seed: int = 42
@@ -312,18 +340,108 @@ class PipelineConfig:
             self.output_dir = Path(self.output_dir)
     
     @classmethod
+    def from_akfs_spec(cls, spec_dict: dict) -> "PipelineConfig":
+        """Build a PipelineConfig from a frozen config.akfs_spec.yaml dictionary."""
+        samp = spec_dict.get("adaptive_sampling", {})
+        vis = spec_dict.get("visual_encoder", {})
+        temp = spec_dict.get("temporal_change", {})
+        geom = spec_dict.get("geometry_validity", {})
+        qual = spec_dict.get("quality_score", {})
+        ent = spec_dict.get("entropy_budget", {})
+        kern = spec_dict.get("dpp_kernel", {})
+        sel = spec_dict.get("selector", {})
+
+        return cls(
+            encoder_backend="dinov3",
+            frame_sampling=FrameSamplingConfig(
+                fps=float(samp.get("candidate_grid_fps", 25.0)),
+                adaptive=True,
+                adaptive_threshold=float(samp.get("hist_threshold", 0.25)),
+                use_spec_adaptive=True,
+                hist_bins=int(samp.get("hist_bins", 256)),
+                epsilon=float(samp.get("epsilon", 1e-10)),
+                always_include_first_and_last=bool(samp.get("always_include_first_and_last", True)),
+                fail_on_decode_error=bool(samp.get("fail_on_decode_error", True)),
+            ),
+            dinov3_encoder=DINOv3EncoderConfig(
+                model_id=str(vis.get("model_id", "facebook/dinov2-base")),
+                pooling=vis.get("pooling", "cls"),
+                batch_size=int(vis.get("batch_size", 32)),
+                temporal_weight=0.0,
+            ),
+            temporal_analysis=TemporalAnalysisConfig(
+                delta_percentile=float(temp.get("delta_percentile", 85.0)),
+                use_ema_smoothing=bool(temp.get("use_ema_smoothing", False)),
+                min_segment_frames=int(temp.get("min_non_change_run", 2)),
+                metric="cosine",
+                epsilon=float(samp.get("epsilon", 1e-10)),
+            ),
+            pairwise_geometry=PairwiseGeometryConfig(
+                enabled=True,
+                n_features=int(geom.get("orb_max_keypoints", 500)),
+                downscale=float(geom.get("downscale", 0.5)),
+                ratio_test=float(geom.get("lowe_ratio", 0.75)),
+                min_ratio_matches=int(geom.get("min_ratio_matches", 20)),
+                min_ransac_inliers=int(geom.get("min_ransac_inliers", 8)),
+                ransac_threshold=float(geom.get("ransac_threshold_px", 1.0)),
+                ransac_confidence=float(geom.get("ransac_confidence", 0.99)),
+                inlier_norm_cap=float(geom.get("inlier_norm_cap", 100.0)),
+                use_lowe_ratio=True,
+            ),
+            entropy_estimator=EntropyEstimatorConfig(
+                num_bins=int(ent.get("entropy_bins", 50)),
+                beta=1.0,
+                pca_components=int(ent.get("pca_components", 32)),
+                k_min=int(ent.get("k_min", 10)),
+                k_max=int(ent.get("k_max", 200)),
+                use_geometry_k=True,
+                geometry_k_weight=float(ent.get("budget_geometry_weight", 0.35)),
+                use_marginal_pca_entropy=True,
+                round_k=True,
+            ),
+            dpp_kernel=DPPKernelConfig(
+                sigma_t_ratio=float(kern.get("temporal_rho", 0.25)),
+                combine_method="convex",
+                visual_weight=float(kern.get("visual_weight", 0.75)),
+                temporal_weight=float(kern.get("temporal_weight", 0.25)),
+                use_2sigma_sq=True,
+                psd_eig_tolerance=float(kern.get("psd_eig_tolerance", -1e-8)),
+                use_quality_scaling=True,
+            ),
+            selector=SelectorConfig(
+                method="dpp",
+                mode="map",
+                seed=int(sel.get("random_seed", 42)),
+                min_frame_gap=int(sel.get("min_gap", 3)),
+                include_change_points=False,
+                use_spec_map=True,
+            ),
+            motion=MotionConfig(enabled=False),
+            use_temporal_encoding=bool(vis.get("concatenate_timestamp", False)),
+            use_entropy_k=True,
+            use_temporal_kernel=True,
+            pipeline_objective="akfs_spec",
+            quality_temporal_weight=float(qual.get("temporal_weight", 0.65)),
+            quality_geometry_weight=float(qual.get("geometry_weight", 0.35)),
+            random_seed=int(sel.get("random_seed", 42)),
+        )
+
+    @classmethod
     def from_dict(cls, config_dict: dict) -> "PipelineConfig":
         """Create config from a dictionary (e.g., loaded from YAML/JSON)."""
+        data = dict(config_dict)
+        if "spec_version" in data:
+            return cls.from_akfs_spec(data)
         # Extract nested configs
-        frame_sampling = FrameSamplingConfig(**config_dict.pop("frame_sampling", {}))
-        clip_encoder = CLIPEncoderConfig(**config_dict.pop("clip_encoder", {}))
-        dinov3_encoder = DINOv3EncoderConfig(**config_dict.pop("dinov3_encoder", {}))
-        temporal_analysis = TemporalAnalysisConfig(**config_dict.pop("temporal_analysis", {}))
-        entropy_estimator = EntropyEstimatorConfig(**config_dict.pop("entropy_estimator", {}))
-        dpp_kernel = DPPKernelConfig(**config_dict.pop("dpp_kernel", {}))
-        selector = SelectorConfig(**config_dict.pop("selector", {}))
-        motion = MotionConfig(**config_dict.pop("motion", {}))
-        pairwise_geometry = PairwiseGeometryConfig(**config_dict.pop("pairwise_geometry", {}))
+        frame_sampling = FrameSamplingConfig(**data.pop("frame_sampling", {}))
+        clip_encoder = CLIPEncoderConfig(**data.pop("clip_encoder", {}))
+        dinov3_encoder = DINOv3EncoderConfig(**data.pop("dinov3_encoder", {}))
+        temporal_analysis = TemporalAnalysisConfig(**data.pop("temporal_analysis", {}))
+        entropy_estimator = EntropyEstimatorConfig(**data.pop("entropy_estimator", {}))
+        dpp_kernel = DPPKernelConfig(**data.pop("dpp_kernel", {}))
+        selector = SelectorConfig(**data.pop("selector", {}))
+        motion = MotionConfig(**data.pop("motion", {}))
+        pairwise_geometry = PairwiseGeometryConfig(**data.pop("pairwise_geometry", {}))
         
         return cls(
             frame_sampling=frame_sampling,
@@ -335,7 +453,7 @@ class PipelineConfig:
             selector=selector,
             motion=motion,
             pairwise_geometry=pairwise_geometry,
-            **config_dict,
+            **data,
         )
     
     def to_dict(self) -> dict:

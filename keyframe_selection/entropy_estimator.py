@@ -6,11 +6,13 @@ density and adaptively determine optimal keyframe count.
 """
 
 import logging
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import numpy as np
 from numpy.typing import NDArray
-from sklearn.decomposition import PCA
+
+if TYPE_CHECKING:
+    from sklearn.decomposition import PCA
 
 # Optional PyTorch for GPU acceleration
 try:
@@ -19,6 +21,11 @@ try:
 except ImportError:
     HAS_TORCH = False
 
+from .akfs_spec import (
+    AKFSSpecConfig,
+    aggregate_frame_geometry_scores,
+    estimate_entropy_budget,
+)
 from .config import EntropyEstimatorConfig
 from .types import EmbeddingBatch, EntropyResult, TemporalAnalysisResult
 
@@ -50,7 +57,7 @@ class EntropyKEstimator:
             config: Estimator configuration. Uses defaults if None.
         """
         self.config = config or EntropyEstimatorConfig()
-        self._pca: Optional[PCA] = None
+        self._pca: Optional["PCA"] = None
     
     def estimate(
         self,
@@ -68,6 +75,47 @@ class EntropyKEstimator:
             EntropyResult with entropy and recommended K.
         """
         embeddings = embedding_batch.effective_embeddings
+
+        if self.config.use_marginal_pca_entropy:
+            n_frames = len(embeddings)
+            if temporal_result is not None and temporal_result.delta_tilde is not None:
+                dt = np.asarray(temporal_result.delta_tilde, dtype=np.float64)
+            else:
+                dt = np.zeros(n_frames, dtype=np.float64)
+
+            if embedding_batch.geometry_frame_scores is not None:
+                g_scores = np.asarray(embedding_batch.geometry_frame_scores, dtype=np.float64)
+            elif (
+                embedding_batch.geometry_consecutive_scores is not None
+                and len(embedding_batch.geometry_consecutive_scores) == max(0, n_frames - 1)
+            ):
+                g_scores = aggregate_frame_geometry_scores(
+                    embedding_batch.geometry_consecutive_scores,
+                    n_frames,
+                )
+            else:
+                g_scores = np.zeros(n_frames, dtype=np.float64)
+
+            spec_cfg = AKFSSpecConfig(
+                pca_components=self.config.pca_components,
+                entropy_bins=self.config.num_bins,
+                budget_geometry_weight=self.config.geometry_k_weight if self.config.use_geometry_k else 0.0,
+                k_min=self.config.k_min,
+                k_max=self.config.k_max,
+                epsilon=self.config.epsilon,
+            )
+            diag = estimate_entropy_budget(
+                embeddings,
+                dt,
+                g_scores,
+                fixed_k=None,
+                config=spec_cfg,
+            )
+            return EntropyResult(
+                entropy=diag.entropy_H,
+                recommended_k=diag.k_final,
+                mean_geometry_score=diag.mean_geometry,
+            )
         
         if len(embeddings) < 2:
             return EntropyResult(
@@ -193,6 +241,8 @@ class EntropyKEstimator:
                 logger.warning(f"GPU PCA failed, falling back to sklearn: {e}")
         
         # CPU implementation with sklearn
+        from sklearn.decomposition import PCA
+
         n_samples, n_features = embeddings.shape
         n_components = min(self.config.pca_components, n_samples, n_features)
         

@@ -17,6 +17,7 @@ try:
 except ImportError:
     HAS_TORCH = False
 
+from .akfs_spec import AKFSSpecConfig, select_gap_aware_map
 from .config import SelectorConfig
 from .types import DPPKernel, EmbeddingBatch, KeyframeResult
 
@@ -82,6 +83,7 @@ class DPPSelector:
         k: Optional[int] = None,
         timestamps: Optional[NDArray[np.float64]] = None,
         change_points: Optional[NDArray[np.int64]] = None,
+        quality: Optional[NDArray[np.float64]] = None,
     ) -> KeyframeResult:
         """
         Select diverse subset using DPP.
@@ -91,6 +93,7 @@ class DPPSelector:
             k: Number of items to select. Uses fixed_k from config if None.
             timestamps: Optional timestamps for selected frames.
             change_points: Optional change points to prioritize in selection.
+            quality: Optional nonnegative quality vector q for spec MAP mode.
         
         Returns:
             KeyframeResult with selected indices.
@@ -102,6 +105,44 @@ class DPPSelector:
             raise ValueError("k must be specified either in call or config.fixed_k")
         
         n = kernel.size
+
+        if self.config.use_spec_map:
+            q = (
+                np.asarray(quality, dtype=np.float64)
+                if quality is not None
+                else np.sqrt(np.maximum(1e-10, np.diag(kernel.kernel)))
+            )
+            spec_cfg = AKFSSpecConfig(
+                min_gap=self.config.min_frame_gap,
+                logdet_tolerance=self.config.logdet_tolerance,
+            )
+            out = select_gap_aware_map(kernel.kernel, q, int(k), config=spec_cfg)
+            if out.feasible and timestamps is not None and len(timestamps) > 0:
+                selected_timestamps = timestamps[out.indices]
+            elif out.feasible:
+                selected_timestamps = out.indices.astype(np.float64)
+            else:
+                selected_timestamps = np.array([], dtype=np.float64)
+            return KeyframeResult(
+                indices=out.indices,
+                timestamps=selected_timestamps,
+                feasible=out.feasible,
+                used_fallback=out.used_fallback,
+                infeasible_reason=out.infeasible_reason,
+                metadata={
+                    "k": len(out.indices),
+                    "requested_k": int(k),
+                    "n": n,
+                    "method": "akfs_spec_cholesky_map",
+                    "mode": "map",
+                    "feasible": out.feasible,
+                    "used_fallback": out.used_fallback,
+                    "infeasible_reason": out.infeasible_reason,
+                    "partial_size": out.partial_size,
+                    "psd_failures_logged": out.psd_failures_logged,
+                },
+            )
+
         k = min(k, n)
         
         if k <= 0:
@@ -170,7 +211,13 @@ class DPPSelector:
         if self.config.method == "dpp":
             if kernel is None:
                 raise ValueError("DPP method requires kernel parameter")
-            result = self.select(kernel, k, embedding_batch.timestamps, change_points)
+            result = self.select(
+                kernel,
+                k,
+                embedding_batch.timestamps,
+                change_points,
+                quality=embedding_batch.quality_scores,
+            )
         elif self.config.method == "kmeans":
             result = self._select_kmeans(embedding_batch, k, change_points)
         elif self.config.method == "hdbscan":

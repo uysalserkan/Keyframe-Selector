@@ -678,7 +678,12 @@ def select_gap_aware_map(
     stalled = False
     psd_failures = 0
 
-    for _ in range(k):
+    # Incremental Cholesky / Schur-complement buffers for O(N K^2) greedy MAP:
+    # d2[i] stores the conditional marginal variance L_{ii} - ||c_i||_2^2 given Y.
+    d2 = np.diag(L).astype(np.float64).copy()
+    C = np.zeros((k, n), dtype=np.float64)
+
+    for s in range(k):
         eligible = [
             i for i in range(n)
             if all(abs(i - j) >= min_gap for j in selected)
@@ -693,22 +698,28 @@ def select_gap_aware_map(
         best_new_logdet = -np.inf
 
         for idx in eligible:
-            if not selected:
-                val = float(L[idx, idx])
-                if val <= 0.0:
-                    psd_failures += 1
-                    continue
-                new_logdet = float(np.log(val))
-                gain = new_logdet
+            d2_val = float(d2[idx])
+            if d2_val > cfg.logdet_tolerance and np.isfinite(d2_val):
+                gain = float(np.log(d2_val))
+                new_logdet = current_logdet + gain
             else:
-                test_set = selected + [idx]
-                sub = L[np.ix_(test_set, test_set)]
-                sign, logdet = np.linalg.slogdet(sub)
-                if sign <= 0.0 or not np.isfinite(logdet):
-                    psd_failures += 1
-                    continue
-                new_logdet = float(logdet)
-                gain = new_logdet - current_logdet
+                # Direct slogdet fallback when incremental residual hits tolerance
+                if not selected:
+                    val = float(L[idx, idx])
+                    if val <= 0.0 or not np.isfinite(val):
+                        psd_failures += 1
+                        continue
+                    new_logdet = float(np.log(val))
+                    gain = new_logdet
+                else:
+                    test_set = selected + [idx]
+                    sub = L[np.ix_(test_set, test_set)]
+                    sign, logdet = np.linalg.slogdet(sub)
+                    if sign <= 0.0 or not np.isfinite(logdet):
+                        psd_failures += 1
+                        continue
+                    new_logdet = float(logdet)
+                    gain = new_logdet - current_logdet
 
             # Declared deterministic tie order:
             # 1) largest Delta(i | Y), 2) larger q_i, 3) smaller index i
@@ -735,6 +746,22 @@ def select_gap_aware_map(
 
         selected.append(best_idx)
         current_logdet = best_new_logdet
+
+        if s + 1 < k:
+            d2_star = float(d2[best_idx])
+            if d2_star <= cfg.logdet_tolerance or not np.isfinite(d2_star):
+                d2_star = float(np.exp(best_gain))
+            if d2_star > 0.0 and np.isfinite(d2_star):
+                denom = float(np.sqrt(d2_star))
+                if s == 0:
+                    e = L[best_idx, :] / denom
+                else:
+                    e = (L[best_idx, :] - (C[:s, best_idx] @ C[:s, :])) / denom
+                C[s, :] = e
+                d2 = d2 - e * e
+            else:
+                # Force direct slogdet fallback on subsequent steps if rank-1 update cannot proceed
+                d2[:] = 0.0
 
     if stalled:
         fallback = gap_fill_dp(q, k, min_gap=min_gap)

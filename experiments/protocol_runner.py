@@ -134,11 +134,14 @@ def create_scene_split_manifest(
     frame_dir: Path,
     evidence_root: Path,
     source_fps: float = 25.0,
+    canonical_max_frames: Optional[int] = None,
+    max_test_frames: Optional[int] = None,
 ) -> Tuple[Dict[str, Any], Path, str]:
     """
     Create deterministic chronological split manifest for a canonical decoded scene folder:
-      - test: i % 8 == 0
-      - val:  i % 8 == 4
+      - optional deterministic uniform subsampling to canonical_max_frames
+      - test frames: indices i % 8 == 0 (optionally uniformly subsampled to max_test_frames)
+      - val frames:  indices i % 8 == 4
       - train (candidate pool input): all remaining frames
     """
     image_exts = ("*.png", "*.PNG", "*.jpg", "*.JPG", "*.jpeg", "*.JPEG")
@@ -151,16 +154,21 @@ def create_scene_split_manifest(
     if not frame_paths:
         raise FileNotFoundError(f"No decoded frames found in {frame_dir}")
 
+    raw_total_frames = len(frame_paths)
+    if canonical_max_frames is not None and canonical_max_frames > 0 and len(frame_paths) > canonical_max_frames:
+        sub_idx = np.unique(np.round(np.linspace(0, len(frame_paths) - 1, canonical_max_frames)).astype(int))
+        frame_paths = [frame_paths[int(i)] for i in sub_idx]
+
     inv_fps = 1.0 / source_fps if source_fps > 0 else 0.0
     entries: List[Dict[str, Any]] = []
-    test_ids: List[int] = []
+    raw_test_ids: List[int] = []
     val_ids: List[int] = []
     train_ids: List[int] = []
 
     for i, path in enumerate(frame_paths):
         if i % 8 == 0:
             partition = "test"
-            test_ids.append(i)
+            raw_test_ids.append(i)
         elif i % 8 == 4:
             partition = "val"
             val_ids.append(i)
@@ -178,6 +186,17 @@ def create_scene_split_manifest(
             }
         )
 
+    if max_test_frames is not None and max_test_frames > 0 and len(raw_test_ids) > max_test_frames:
+        sel_pos = np.unique(np.round(np.linspace(0, len(raw_test_ids) - 1, max_test_frames)).astype(int))
+        test_ids = [raw_test_ids[int(p)] for p in sel_pos]
+        test_id_set = set(test_ids)
+        for e in entries:
+            if e["partition"] == "test" and e["frame_id"] not in test_id_set:
+                e["partition"] = "test_unused"
+    else:
+        test_ids = raw_test_ids
+
+    excluded_ids = sorted(set(raw_test_ids) | set(val_ids))
     test_entries = [e for e in entries if e["partition"] == "test"]
     test_manifest_sha256 = sha256_bytes(canonical_json_bytes(test_entries))
 
@@ -185,9 +204,12 @@ def create_scene_split_manifest(
         "protocol_version": "akfs-protocol-v1",
         "scene": scene,
         "source_fps": source_fps,
+        "raw_source_frames": raw_total_frames,
+        "canonical_max_frames": canonical_max_frames,
+        "max_test_frames": max_test_frames,
         "total_source_frames": len(entries),
         "partition_rule": {
-            "test": "i % 8 == 0",
+            "test": "i % 8 == 0" + (f" (uniform max {max_test_frames})" if max_test_frames else ""),
             "val": "i % 8 == 4",
             "train": "remaining",
         },
@@ -195,15 +217,25 @@ def create_scene_split_manifest(
             "train": len(train_ids),
             "val": len(val_ids),
             "test": len(test_ids),
+            "test_unused": len(raw_test_ids) - len(test_ids),
         },
         "train_frame_ids": train_ids,
         "val_frame_ids": val_ids,
         "test_frame_ids": test_ids,
+        "excluded_frame_ids": excluded_ids,
         "test_manifest_sha256": test_manifest_sha256,
         "frames": entries,
     }
 
-    split_path = evidence_root / "splits" / scene / "manifest.json"
+    split_dir = evidence_root / "splits" / scene
+    split_dir.mkdir(parents=True, exist_ok=True)
+    test_filenames_path = split_dir / "test_filenames.txt"
+    test_filenames_path.write_text(
+        "\n".join(entries[fid]["filename"] for fid in test_ids) + ("\n" if test_ids else ""),
+        encoding="utf-8",
+    )
+
+    split_path = split_dir / "manifest.json"
     split_sha256 = write_json_with_hash(split_path, split_manifest)
     return split_manifest, split_path, split_sha256
 
@@ -378,6 +410,69 @@ def select_geometry_baseline(
 # ---------------------------------------------------------------------------
 
 
+def _prepare_scene_features(
+    *,
+    frame_dir: Path,
+    split_manifest: Dict[str, Any],
+    use_adaptive: bool,
+    feature_backend: str,
+    cfg: AKFSSpecConfig,
+) -> Dict[str, Any]:
+    """Load train frames, build candidate pool, and compute DINOv2 + ORB/RANSAC once per scene/pool."""
+    t0 = time.perf_counter()
+    train_entries = [e for e in split_manifest["frames"] if e["partition"] == "train"]
+    train_frame_ids = [int(e["frame_id"]) for e in train_entries]
+    train_timestamps = np.asarray([float(e["timestamp"]) for e in train_entries], dtype=np.float64)
+
+    train_frames_bgr: List[Optional[NDArray[np.uint8]]] = []
+    for entry in train_entries:
+        img = cv2.imread(str(frame_dir / entry["filename"]))
+        if img is None:
+            return {"decode_error": f"decode_failure:{entry['filename']}", "prep_elapsed_s": time.perf_counter() - t0}
+        train_frames_bgr.append(img)
+
+    if use_adaptive:
+        cand_local_idx, _ = select_adaptive_candidates(
+            train_frames_bgr,
+            source_fps=float(split_manifest["source_fps"]),
+            config=cfg,
+        )
+    else:
+        cand_local_idx = list(range(len(train_frames_bgr)))
+
+    cand_source_ids = [train_frame_ids[i] for i in cand_local_idx]
+    cand_frames: List[NDArray[np.uint8]] = [train_frames_bgr[i] for i in cand_local_idx]  # type: ignore[misc]
+    cand_timestamps = train_timestamps[cand_local_idx]
+    n_cand = len(cand_frames)
+
+    if feature_backend == "dinov2":
+        features, encoder_meta = extract_features_dinov2(cand_frames)
+    else:
+        features = extract_features_synthetic(cand_frames)
+        encoder_meta = {"model_id": "synthetic_16x16_rgb_768d", "device": "cpu"}
+
+    _, delta_tilde, nu, change_points = compute_temporal_change_signal(features, config=cfg)
+    pair_scores: List[float] = []
+    for j in range(max(0, n_cand - 1)):
+        a_j, _, _ = compute_pair_geometry_score(cand_frames[j], cand_frames[j + 1], config=cfg)
+        pair_scores.append(a_j)
+    geom_scores = aggregate_frame_geometry_scores(pair_scores, n_cand)
+
+    return {
+        "decode_error": None,
+        "cand_source_ids": cand_source_ids,
+        "cand_timestamps": cand_timestamps,
+        "n_cand": n_cand,
+        "features": features,
+        "encoder_meta": encoder_meta,
+        "delta_tilde": delta_tilde,
+        "nu": nu,
+        "change_points": change_points,
+        "geom_scores": geom_scores,
+        "prep_elapsed_s": time.perf_counter() - t0,
+    }
+
+
 def run_single_experiment(
     scene: str,
     method: str,
@@ -392,6 +487,7 @@ def run_single_experiment(
     repo_root: Path,
     feature_backend: str = "dinov2",
     spec_cfg: Optional[AKFSSpecConfig] = None,
+    scene_cache: Optional[Dict[bool, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Execute one {scene}/{method}/{budget}/{seed} selection run and emit all contract artifacts."""
     cfg = spec_cfg or AKFSSpecConfig()
@@ -401,20 +497,23 @@ def run_single_experiment(
     t0 = time.perf_counter()
     log_lines: List[str] = [f"[run_id={run_id}] start"]
 
-    # Load ONLY train frames (strictly excluding val and test frames!)
-    train_entries = [e for e in split_manifest["frames"] if e["partition"] == "train"]
-    train_frame_ids = [int(e["frame_id"]) for e in train_entries]
-    train_timestamps = np.asarray([float(e["timestamp"]) for e in train_entries], dtype=np.float64)
+    use_adaptive = method != "ablation_no_adaptive"
+    if scene_cache is not None and use_adaptive in scene_cache:
+        prepared = scene_cache[use_adaptive]
+        cache_hit = True
+    else:
+        prepared = _prepare_scene_features(
+            frame_dir=frame_dir,
+            split_manifest=split_manifest,
+            use_adaptive=use_adaptive,
+            feature_backend=feature_backend,
+            cfg=cfg,
+        )
+        if scene_cache is not None:
+            scene_cache[use_adaptive] = prepared
+        cache_hit = False
 
-    train_frames_bgr: List[Optional[NDArray[np.uint8]]] = []
-    decode_error: Optional[str] = None
-    for entry in train_entries:
-        img = cv2.imread(str(frame_dir / entry["filename"]))
-        if img is None:
-            decode_error = f"decode_failure:{entry['filename']}"
-            break
-        train_frames_bgr.append(img)
-
+    decode_error = prepared["decode_error"]
     if decode_error is not None:
         log_lines.append(f"ERROR: {decode_error}")
         elapsed = time.perf_counter() - t0
@@ -443,37 +542,16 @@ def run_single_experiment(
             extra_metrics={},
         )
 
-    # Candidate pool construction (shared across methods except ablation_no_adaptive)
-    use_adaptive = method != "ablation_no_adaptive"
-    if use_adaptive:
-        cand_local_idx, _ = select_adaptive_candidates(
-            train_frames_bgr,
-            source_fps=float(split_manifest["source_fps"]),
-            config=cfg,
-        )
-    else:
-        cand_local_idx = list(range(len(train_frames_bgr)))
-
-    cand_source_ids = [train_frame_ids[i] for i in cand_local_idx]
-    cand_frames: List[NDArray[np.uint8]] = [train_frames_bgr[i] for i in cand_local_idx]  # type: ignore[misc]
-    cand_timestamps = train_timestamps[cand_local_idx]
-    n_cand = len(cand_frames)
-    log_lines.append(f"candidates={n_cand} (adaptive={use_adaptive})")
-
-    # Feature extraction
-    if feature_backend == "dinov2":
-        features, encoder_meta = extract_features_dinov2(cand_frames)
-    else:
-        features = extract_features_synthetic(cand_frames)
-        encoder_meta = {"model_id": "synthetic_16x16_rgb_768d", "device": "cpu"}
-
-    # Temporal change & geometry validity
-    _, delta_tilde, nu, change_points = compute_temporal_change_signal(features, config=cfg)
-    pair_scores: List[float] = []
-    for j in range(max(0, n_cand - 1)):
-        a_j, _, _ = compute_pair_geometry_score(cand_frames[j], cand_frames[j + 1], config=cfg)
-        pair_scores.append(a_j)
-    geom_scores = aggregate_frame_geometry_scores(pair_scores, n_cand)
+    cand_source_ids: List[int] = prepared["cand_source_ids"]
+    cand_timestamps: NDArray[np.float64] = prepared["cand_timestamps"]
+    n_cand: int = prepared["n_cand"]
+    features: NDArray[np.float64] = prepared["features"]
+    encoder_meta: Dict[str, Any] = prepared["encoder_meta"]
+    delta_tilde: NDArray[np.float64] = prepared["delta_tilde"]
+    nu: float = prepared["nu"]
+    change_points: NDArray[np.int64] = prepared["change_points"]
+    geom_scores: NDArray[np.float64] = prepared["geom_scores"]
+    log_lines.append(f"candidates={n_cand} (adaptive={use_adaptive}, cache_hit={cache_hit})")
 
     # Budget determination
     budget_diag = estimate_entropy_budget(
@@ -538,10 +616,9 @@ def run_single_experiment(
     status = "ok" if outcome.feasible else "infeasible"
     failure_code = None if outcome.feasible else (outcome.infeasible_reason or "selection_infeasible")
 
-    # Sanity check: zero leakage of test or validation frames
-    leaked = (set(selected_source_ids) & set(split_manifest["test_frame_ids"])) | (
-        set(selected_source_ids) & set(split_manifest["val_frame_ids"])
-    )
+    # Sanity check: zero leakage of test, test_unused, or validation frames
+    excluded = set(split_manifest.get("excluded_frame_ids", split_manifest["test_frame_ids"] + split_manifest["val_frame_ids"]))
+    leaked = set(selected_source_ids) & excluded
     if leaked:
         raise RuntimeError(f"Protocol violation: leaked test/val frames {sorted(leaked)}")
 
@@ -682,6 +759,30 @@ def _write_run_artifacts(
     return manifest_obj
 
 
+def _load_existing_run_if_valid(
+    evidence_root: Path,
+    scene: str,
+    method: str,
+    budget_label: str,
+    seed: int,
+) -> Optional[Dict[str, Any]]:
+    rel_man = Path("manifests") / scene / method / budget_label / f"{seed}.json"
+    man_path = evidence_root / rel_man
+    if not man_path.exists():
+        return None
+    try:
+        man = json.loads(man_path.read_text(encoding="utf-8"))
+        for art in man.get("artifacts", {}).values():
+            art_path = evidence_root / art["path"]
+            if not art_path.exists() or sha256_file(art_path) != art["sha256"]:
+                return None
+        man["manifest_path"] = str(rel_man)
+        man["manifest_sha256"] = sha256_file(man_path)
+        return man
+    except Exception:
+        return None
+
+
 def run_scene_suite(
     scene: str,
     frame_dir: Path,
@@ -693,19 +794,34 @@ def run_scene_suite(
     seed: int = 42,
     source_fps: float = 25.0,
     feature_backend: str = "dinov2",
+    canonical_max_frames: Optional[int] = None,
+    max_test_frames: Optional[int] = None,
+    skip_existing: bool = False,
 ) -> Dict[str, Any]:
     """Run fixed-budget and matched adaptive-budget matrix for one scene and update evidence-index.json."""
-    split_manifest, split_path, split_sha256 = create_scene_split_manifest(
-        scene=scene,
-        frame_dir=frame_dir,
-        evidence_root=evidence_root,
-        source_fps=source_fps,
-    )
+    split_path = evidence_root / "splits" / scene / "manifest.json"
+    if skip_existing and split_path.exists():
+        split_manifest = json.loads(split_path.read_text(encoding="utf-8"))
+        split_sha256 = sha256_file(split_path)
+    else:
+        split_manifest, split_path, split_sha256 = create_scene_split_manifest(
+            scene=scene,
+            frame_dir=frame_dir,
+            evidence_root=evidence_root,
+            source_fps=source_fps,
+            canonical_max_frames=canonical_max_frames,
+            max_test_frames=max_test_frames,
+        )
 
     runs: List[Dict[str, Any]] = []
+    scene_cache: Dict[bool, Dict[str, Any]] = {}
 
     # 1. Primary fixed-budget runs (K=fixed_k)
     for method in methods:
+        existing = _load_existing_run_if_valid(evidence_root, scene, method, f"fixed_{fixed_k}", seed) if skip_existing else None
+        if existing is not None:
+            runs.append(existing)
+            continue
         runs.append(
             run_single_experiment(
                 scene=scene,
@@ -720,29 +836,37 @@ def run_scene_suite(
                 evidence_root=evidence_root,
                 repo_root=repo_root,
                 feature_backend=feature_backend,
+                scene_cache=scene_cache,
             )
         )
 
     # 2. Adaptive-budget matched runs: Proposed chooses K_s, all comparators match exact K_s
     if run_adaptive_matched and "proposed" in methods:
-        prop_adapt = run_single_experiment(
-            scene=scene,
-            method="proposed",
-            budget_label="adaptive_matched",
-            requested_k=None,
-            seed=seed,
-            frame_dir=frame_dir,
-            split_manifest=split_manifest,
-            split_path=split_path,
-            split_sha256=split_sha256,
-            evidence_root=evidence_root,
-            repo_root=repo_root,
-            feature_backend=feature_backend,
-        )
+        prop_adapt = _load_existing_run_if_valid(evidence_root, scene, "proposed", "adaptive_matched", seed) if skip_existing else None
+        if prop_adapt is None:
+            prop_adapt = run_single_experiment(
+                scene=scene,
+                method="proposed",
+                budget_label="adaptive_matched",
+                requested_k=None,
+                seed=seed,
+                frame_dir=frame_dir,
+                split_manifest=split_manifest,
+                split_path=split_path,
+                split_sha256=split_sha256,
+                evidence_root=evidence_root,
+                repo_root=repo_root,
+                feature_backend=feature_backend,
+                scene_cache=scene_cache,
+            )
         runs.append(prop_adapt)
         k_s = int(prop_adapt["counts"]["requested_k"])
         for method in methods:
             if method == "proposed":
+                continue
+            existing = _load_existing_run_if_valid(evidence_root, scene, method, "adaptive_matched", seed) if skip_existing else None
+            if existing is not None:
+                runs.append(existing)
                 continue
             runs.append(
                 run_single_experiment(
@@ -758,6 +882,7 @@ def run_scene_suite(
                     evidence_root=evidence_root,
                     repo_root=repo_root,
                     feature_backend=feature_backend,
+                    scene_cache=scene_cache,
                 )
             )
 
@@ -795,9 +920,14 @@ def main() -> None:
     parser.add_argument("--source-fps", type=float, default=25.0)
     parser.add_argument("--feature-backend", choices=("dinov2", "synthetic"), default="dinov2")
     parser.add_argument("--include-ablations", action="store_true")
+    parser.add_argument("--methods", type=str, default=None, help="Comma-separated method list overriding CORE_METHODS")
+    parser.add_argument("--canonical-max-frames", type=int, default=None)
+    parser.add_argument("--max-test-frames", type=int, default=None)
+    parser.add_argument("--skip-existing", action="store_true")
     args = parser.parse_args()
 
-    methods = list(CORE_METHODS) + (list(ABLATION_METHODS) if args.include_ablations else [])
+    base_methods = [m.strip() for m in args.methods.split(",") if m.strip()] if args.methods else list(CORE_METHODS)
+    methods = base_methods + ([m for m in ABLATION_METHODS if m not in base_methods] if args.include_ablations else [])
     repo_root = Path(__file__).resolve().parents[1]
     run_scene_suite(
         scene=args.scene,
@@ -809,6 +939,9 @@ def main() -> None:
         seed=args.seed,
         source_fps=args.source_fps,
         feature_backend=args.feature_backend,
+        canonical_max_frames=args.canonical_max_frames,
+        max_test_frames=args.max_test_frames,
+        skip_existing=args.skip_existing,
     )
 
 

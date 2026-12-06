@@ -319,6 +319,19 @@ def build_config(args: argparse.Namespace) -> PipelineConfig:
     if args.config:
         config_dict = load_config(args.config)
         config = PipelineConfig.from_dict(config_dict)
+        if args.video:
+            config.video_path = Path(args.video)
+        if args.frames:
+            config.frame_dir = Path(args.frames)
+        if args.output != "output":
+            config.output_dir = Path(args.output)
+        if args.num_keyframes is not None:
+            config.selector.fixed_k = args.num_keyframes
+        if args.device != "auto":
+            device = "cuda" if args.device == "cuda" else "cpu"
+            config.device = device
+            config.clip_encoder.device = device
+            config.dinov3_encoder.device = device
         return config
     else:
         config = PipelineConfig()
@@ -483,6 +496,10 @@ def main():
         logger.info("=" * 60)
         logger.info("RESULTS")
         logger.info("=" * 60)
+        if not result.keyframes.feasible:
+            logger.warning(
+                f"Selection infeasible: {result.keyframes.infeasible_reason}"
+            )
         logger.info(f"Selected {len(result.keyframes)} keyframes")
         logger.info(f"Frame indices: {result.keyframes.indices.tolist()}")
         logger.info(f"Timestamps: {[f'{t:.2f}s' for t in result.keyframes.timestamps]}")

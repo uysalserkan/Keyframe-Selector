@@ -7,23 +7,28 @@
 # (auto-enables pairwise geometry and geometry-aware K).
 
 video_path: null
-frame_dir: /Users/serkan.uysal/Downloads/stump/images_2
-output_dir: ./output_geometric_sfm_stump
+frame_dir: null
+output_dir: ./output_geometric_sfm
 save_intermediate: false
 
 encoder_backend: dinov3
 
 frame_sampling:
-  fps: 15.0
+  fps: 25.0
   adaptive: true
-  adaptive_threshold: 25.0
+  adaptive_threshold: 0.25
+  use_spec_adaptive: true
+  hist_bins: 256
+  epsilon: 1.0e-10
+  always_include_first_and_last: true
+  fail_on_decode_error: true
   output_format: jpg
   jpeg_quality: 95
 
 dinov3_encoder:
   model_id: "facebook/dinov2-base"
   revision: null
-  temporal_weight: 0.12
+  temporal_weight: 0.0
   pooling: cls
   batch_size: 32
   use_fp16: true
@@ -31,7 +36,7 @@ dinov3_encoder:
 
 clip_encoder:
   model_name: "ViT-L/14"
-  temporal_weight: 0.12
+  temporal_weight: 0.0
   batch_size: 32
   use_fp16: true
   device: null
@@ -42,10 +47,12 @@ temporal_analysis:
   ema_alpha: 0.3
   min_segment_frames: 2
   use_gpu: true
+  metric: cosine
+  epsilon: 1.0e-10
 
 entropy_estimator:
   num_bins: 50
-  beta: 2.0
+  beta: 1.0
   pca_components: 32
   k_min: 10
   k_max: 200
@@ -53,14 +60,21 @@ entropy_estimator:
   use_gpu: true
   use_geometry_k: true
   geometry_k_weight: 0.35
+  use_marginal_pca_entropy: true
+  round_k: true
 
 dpp_kernel:
   sigma_f: null
   sigma_t_ratio: 0.25
-  combine_method: hadamard
+  combine_method: convex
+  visual_weight: 0.75
+  temporal_weight: 0.25
+  use_2sigma_sq: true
+  psd_eig_tolerance: -1.0e-8
+  use_quality_scaling: true
   use_gpu: true
-  feature_source: fused
-  alpha_semantic: 0.45
+  feature_source: semantic
+  alpha_semantic: 0.5
   sigma_geometric: null
 
 selector:
@@ -70,7 +84,9 @@ selector:
   seed: 42
   num_samples: 1
   min_frame_gap: 3
-  include_change_points: true
+  include_change_points: false
+  use_spec_map: true
+  logdet_tolerance: 1.0e-12
   kmeans_init: k-means++
   kmeans_n_init: 10
   kmeans_max_iter: 300
@@ -91,6 +107,10 @@ pairwise_geometry:
   ransac_threshold: 1.0
   ransac_confidence: 0.99
   downscale: 0.5
+  use_lowe_ratio: true
+  min_ratio_matches: 20
+  min_ransac_inliers: 8
+  inlier_norm_cap: 100.0
 
 motion:
   enabled: false
@@ -98,11 +118,11 @@ motion:
   method: farneback
   flow_scale: 0.5
 
-use_temporal_encoding: true
+use_temporal_encoding: false
 use_entropy_k: true
 use_temporal_kernel: true
 
-pipeline_objective: geometric_sfm
+pipeline_objective: akfs_spec
 
 random_seed: 42
 verbose: true

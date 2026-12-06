@@ -18,6 +18,7 @@ try:
 except ImportError:
     HAS_TORCH = False
 
+from .akfs_spec import AKFSSpecConfig, compute_temporal_change_signal
 from .config import TemporalAnalysisConfig
 from .types import EmbeddingBatch, TemporalAnalysisResult
 
@@ -55,42 +56,7 @@ class TemporalDeltaComputer:
             TemporalAnalysisResult with deltas and change points.
         """
         embeddings = embedding_batch.effective_embeddings
-        
-        if len(embeddings) < 2:
-            return TemporalAnalysisResult(
-                deltas=np.array([]),
-                threshold=0.0,
-                change_points=np.array([], dtype=np.int64),
-            )
-        
-        # Compute L2 deltas between consecutive embeddings
-        deltas = self._compute_deltas(embeddings)
-        
-        # Apply EMA smoothing if configured
-        if self.config.use_ema_smoothing:
-            deltas = self._apply_ema(deltas, self.config.ema_alpha)
-        
-        # Compute threshold using percentile
-        threshold = np.percentile(deltas, self.config.delta_percentile)
-        
-        # Find change points above threshold
-        change_points = self._find_change_points(deltas, threshold)
-        
-        # Compute soft segment probabilities
-        segment_probs = self._compute_segment_probs(deltas)
-        
-        logger.info(
-            f"Temporal analysis: {len(deltas)} deltas, "
-            f"threshold (P{self.config.delta_percentile}): {threshold:.4f}, "
-            f"change points: {len(change_points)}"
-        )
-        
-        return TemporalAnalysisResult(
-            deltas=deltas,
-            threshold=threshold,
-            change_points=change_points,
-            segment_probs=segment_probs,
-        )
+        return self.compute_from_embeddings(embeddings)
     
     def compute_from_embeddings(
         self,
@@ -105,6 +71,24 @@ class TemporalDeltaComputer:
         Returns:
             TemporalAnalysisResult with deltas and change points.
         """
+        if self.config.metric == "cosine":
+            spec_cfg = AKFSSpecConfig(
+                delta_percentile=self.config.delta_percentile,
+                min_non_change_run=self.config.min_segment_frames,
+                epsilon=self.config.epsilon,
+            )
+            deltas, delta_tilde, nu, change_points = compute_temporal_change_signal(
+                embeddings,
+                config=spec_cfg,
+            )
+            return TemporalAnalysisResult(
+                deltas=deltas,
+                threshold=nu,
+                change_points=change_points,
+                segment_probs=None,
+                delta_tilde=delta_tilde,
+            )
+
         if len(embeddings) < 2:
             return TemporalAnalysisResult(
                 deltas=np.array([]),

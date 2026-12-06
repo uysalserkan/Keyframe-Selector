@@ -8,10 +8,11 @@ with support for ablation studies and configurable stages.
 import logging
 from dataclasses import replace
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import TYPE_CHECKING, List, Optional, Union
 
 import numpy as np
 
+from .akfs_spec import AKFSSpecConfig, compute_quality_scores, l2_normalize_features
 from .config import PipelineConfig
 from .types import (
     EmbeddingBatch,
@@ -20,8 +21,6 @@ from .types import (
     PipelineResult,
 )
 from .frame_sampling import FrameSampler
-from .clip_encoder import CLIPTemporalEncoder
-from .dinov3_encoder import DINOv3TemporalEncoder
 from .temporal_analysis import TemporalDeltaComputer
 from .entropy_estimator import EntropyKEstimator
 from .dpp_kernel import DPPKernelBuilder
@@ -29,16 +28,21 @@ from .selector import DPPSelector
 from .motion import MotionEncoder
 from .pairwise_geometry import (
     compute_consecutive_fundamental_scores,
+    compute_frame_geometry_scores,
     compute_geometry_point_features,
 )
 from .utils.timing import Timer
 from .utils.io import set_global_seed, ensure_dir
 from .utils.threading_env import configure_host_threading, get_last_configured_num_threads
 
+if TYPE_CHECKING:
+    from .clip_encoder import CLIPTemporalEncoder
+    from .dinov3_encoder import DINOv3TemporalEncoder
+
 logger = logging.getLogger(__name__)
 
 # Type alias for image encoders
-ImageEncoder = Union[CLIPTemporalEncoder, DINOv3TemporalEncoder]
+ImageEncoder = Union["CLIPTemporalEncoder", "DINOv3TemporalEncoder"]
 
 
 class KeyframeSelectionPipeline:
@@ -73,6 +77,8 @@ class KeyframeSelectionPipeline:
             config: Pipeline configuration. Uses defaults if None.
         """
         self.config = config or PipelineConfig()
+        if self.config.pipeline_objective == "akfs_spec":
+            self._enforce_akfs_spec_flags()
         
         # Set global seed for reproducibility
         set_global_seed(self.config.random_seed)
@@ -85,6 +91,48 @@ class KeyframeSelectionPipeline:
         self._entropy_estimator: Optional[EntropyKEstimator] = None
         self._kernel_builder: Optional[DPPKernelBuilder] = None
         self._selector: Optional[DPPSelector] = None
+
+    def _enforce_akfs_spec_flags(self) -> None:
+        """Align sub-configs to the frozen AKFS specification when pipeline_objective == 'akfs_spec'."""
+        c = self.config
+        c.use_temporal_encoding = False
+        c.motion = replace(c.motion, enabled=False)
+        c.frame_sampling = replace(
+            c.frame_sampling,
+            adaptive=True,
+            use_spec_adaptive=True,
+            always_include_first_and_last=True,
+            fail_on_decode_error=True,
+        )
+        c.temporal_analysis = replace(
+            c.temporal_analysis,
+            metric="cosine",
+            use_ema_smoothing=False,
+        )
+        c.pairwise_geometry = replace(
+            c.pairwise_geometry,
+            enabled=True,
+            use_lowe_ratio=True,
+        )
+        c.entropy_estimator = replace(
+            c.entropy_estimator,
+            use_marginal_pca_entropy=True,
+            use_geometry_k=True,
+            round_k=True,
+        )
+        c.dpp_kernel = replace(
+            c.dpp_kernel,
+            combine_method="convex",
+            use_2sigma_sq=True,
+            use_quality_scaling=True,
+        )
+        c.selector = replace(
+            c.selector,
+            method="dpp",
+            mode="map",
+            use_spec_map=True,
+            include_change_points=False,
+        )
     
     @property
     def frame_sampler(self) -> FrameSampler:
@@ -103,16 +151,20 @@ class KeyframeSelectionPipeline:
         """
         if self._image_encoder is None:
             if self.config.encoder_backend == "dinov3":
+                from .dinov3_encoder import DINOv3TemporalEncoder
+
                 self._image_encoder = DINOv3TemporalEncoder(self.config.dinov3_encoder)
                 logger.info(f"Using DINOv3 encoder: {self.config.dinov3_encoder.model_id}")
             else:
                 # Default to CLIP
+                from .clip_encoder import CLIPTemporalEncoder
+
                 self._image_encoder = CLIPTemporalEncoder(self.config.clip_encoder)
                 logger.info(f"Using CLIP encoder: {self.config.clip_encoder.model_name}")
         return self._image_encoder
     
     @property
-    def clip_encoder(self) -> CLIPTemporalEncoder:
+    def clip_encoder(self) -> "CLIPTemporalEncoder":
         """
         Get CLIP encoder (for backward compatibility).
         
@@ -124,6 +176,8 @@ class KeyframeSelectionPipeline:
                 f"'{self.config.encoder_backend}'. Consider using image_encoder instead."
             )
         if self._image_encoder is None:
+            from .clip_encoder import CLIPTemporalEncoder
+
             self._image_encoder = CLIPTemporalEncoder(self.config.clip_encoder)
         return self._image_encoder  # type: ignore
     
@@ -209,6 +263,8 @@ class KeyframeSelectionPipeline:
                     video_fps=self.config.frame_sampling.fps,
                     max_workers=get_last_configured_num_threads(),
                 )
+                if self.config.frame_sampling.use_spec_adaptive:
+                    frame_batch = self.frame_sampler.sample_frame_batch(frame_batch)
         timing["frame_sampling"] = t.elapsed
         
         logger.info(f"Loaded {len(frame_batch)} frames")
@@ -219,6 +275,9 @@ class KeyframeSelectionPipeline:
                 frame_batch,
                 add_temporal=self.config.use_temporal_encoding,
             )
+            if self.config.pipeline_objective == "akfs_spec" and len(embedding_batch) > 0:
+                embedding_batch.embeddings = l2_normalize_features(embedding_batch.embeddings).astype(np.float32)
+                embedding_batch.temporal_embeddings = None
         # Keep timing key as "clip_encoding" for backward compatibility
         timing[f"2_{self.config.encoder_backend}_encoding"] = t.elapsed
         
@@ -241,9 +300,9 @@ class KeyframeSelectionPipeline:
                     )
             timing["motion_encoding"] = t.elapsed
         
-        # Pairwise geometry (ORB + F-matrix) for geometric_sfm / fused kernels / sequential selection
+        # Pairwise geometry (ORB + F-matrix) for geometric_sfm / akfs_spec / fused kernels / sequential selection
         pairwise_cfg = self.config.pairwise_geometry
-        if self.config.pipeline_objective == "geometric_sfm" and not pairwise_cfg.enabled:
+        if self.config.pipeline_objective in ("geometric_sfm", "akfs_spec") and not pairwise_cfg.enabled:
             pairwise_cfg = replace(pairwise_cfg, enabled=True)
         if pairwise_cfg.enabled and len(frame_batch) >= 2:
             with Timer("2c_pairwise_geometry", log=self.config.verbose) as t:
@@ -257,12 +316,36 @@ class KeyframeSelectionPipeline:
                     scores,
                     len(frame_batch),
                 )
+                embedding_batch.geometry_frame_scores = compute_frame_geometry_scores(
+                    scores,
+                    len(frame_batch),
+                )
             timing["pairwise_geometry"] = t.elapsed
+        elif self.config.pipeline_objective == "akfs_spec":
+            embedding_batch.geometry_frame_scores = np.zeros(len(frame_batch), dtype=np.float64)
         
         # Stage 3: Temporal change analysis
         with Timer("3_temporal_analysis", log=self.config.verbose) as t:
             temporal_result = self.temporal_analyzer.compute(embedding_batch)
         timing["temporal_analysis"] = t.elapsed
+
+        if self.config.pipeline_objective == "akfs_spec" and len(frame_batch) > 0:
+            dt = (
+                temporal_result.delta_tilde
+                if temporal_result.delta_tilde is not None
+                else np.zeros(len(frame_batch), dtype=np.float64)
+            )
+            g_scores = (
+                embedding_batch.geometry_frame_scores
+                if embedding_batch.geometry_frame_scores is not None
+                else np.zeros(len(frame_batch), dtype=np.float64)
+            )
+            spec_q_cfg = AKFSSpecConfig(
+                quality_temporal_weight=self.config.quality_temporal_weight,
+                quality_geometry_weight=self.config.quality_geometry_weight,
+                epsilon=self.config.frame_sampling.epsilon,
+            )
+            embedding_batch.quality_scores = compute_quality_scores(dt, g_scores, config=spec_q_cfg)
         
         # Stage 4: K determination (fixed or entropy-based)
         with Timer("4_entropy_estimation", log=self.config.verbose) as t:
@@ -317,7 +400,7 @@ class KeyframeSelectionPipeline:
         timing["selection"] = t.elapsed
         
         # Add frame paths to result
-        if len(frame_batch.frames) > 0 and frame_batch.frames[0].path is not None:
+        if keyframe_result.feasible and len(frame_batch.frames) > 0 and frame_batch.frames[0].path is not None:
             keyframe_result.paths = [
                 frame_batch.frames[i].path for i in keyframe_result.indices
             ]
@@ -382,6 +465,9 @@ class KeyframeSelectionPipeline:
             "timestamps": keyframe_result.timestamps.tolist(),
             "k": len(keyframe_result),
             "total_frames": len(frame_batch),
+            "feasible": keyframe_result.feasible,
+            "used_fallback": keyframe_result.used_fallback,
+            "infeasible_reason": keyframe_result.infeasible_reason,
             "metadata": keyframe_result.metadata,
         }
         

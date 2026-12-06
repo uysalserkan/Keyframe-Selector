@@ -13,6 +13,7 @@ Verifies:
 from __future__ import annotations
 
 import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,8 +21,15 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from experiments.downstream_colmap_3dgs import (
+    inspect_colmap_sparse_dir,
+    patch_gaussian_splatting_reader,
+    update_run_manifest_and_index,
+)
+from experiments.generate_latex_tables import generate_all_tables
 from experiments.protocol_runner import (
     CORE_METHODS,
+    create_scene_split_manifest,
     run_scene_suite,
     sha256_file,
 )
@@ -101,6 +109,144 @@ class TestProtocolRunnerM3(unittest.TestCase):
 
             # All 5 methods in adaptive_matched used the EXACT same K_s chosen by Proposed
             self.assertEqual(len(adaptive_ks), 1)
+
+            # 3. Verify deterministic LaTeX table generation from the verified manifests
+            gen_dir = tmp / "generated"
+            tables = generate_all_tables(evidence_root, gen_dir)
+            self.assertEqual(set(tables.keys()), {"fixed_budget", "adaptive_budget", "ablations", "efficiency", "failures"})
+            for tpath in tables.values():
+                self.assertTrue(tpath.exists())
+                content = tpath.read_text(encoding="utf-8")
+                self.assertIn("\\begin{table", content)
+                self.assertIn("\\end{table", content)
+
+    def test_canonical_subsampling_and_bounded_test_split(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            frame_dir = tmp / "raw_scene"
+            frame_dir.mkdir()
+            ev = tmp / "evidence"
+            for i in range(160):
+                img = np.full((16, 16, 3), i % 256, dtype=np.uint8)
+                cv2.imwrite(str(frame_dir / f"frame_{i:04d}.png"), img)
+
+            split_manifest, _, _ = create_scene_split_manifest(
+                scene="SubScene",
+                frame_dir=frame_dir,
+                evidence_root=ev,
+                source_fps=25.0,
+                canonical_max_frames=80,
+                max_test_frames=5,
+            )
+            self.assertEqual(split_manifest["raw_source_frames"], 160)
+            self.assertEqual(split_manifest["total_source_frames"], 80)
+            self.assertEqual(split_manifest["counts"]["test"], 5)
+            self.assertEqual(split_manifest["counts"]["test_unused"], 5)
+            self.assertEqual(len(split_manifest["excluded_frame_ids"]), 20)
+            tf_file = ev / "splits" / "SubScene" / "test_filenames.txt"
+            self.assertTrue(tf_file.exists())
+            self.assertEqual(len([ln for ln in tf_file.read_text().splitlines() if ln.strip()]), 5)
+
+    def test_colmap_images_bin_parser_and_sparse_inspection(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sparse = Path(tmpdir) / "sparse"
+            (sparse / "0").mkdir(parents=True)
+            (sparse / "1").mkdir(parents=True)
+            (sparse / "0" / "images.bin").write_bytes(struct.pack("<Q", 12) + b"\x00" * 16)
+            (sparse / "1" / "images.bin").write_bytes(struct.pack("<Q", 3) + b"\x00" * 16)
+
+            info = inspect_colmap_sparse_dir(sparse)
+            self.assertEqual(info["graph_components"], 2)
+            self.assertEqual(info["registered_frames"], 12)
+            self.assertTrue(str(info["best_model_dir"]).endswith("sparse/0"))
+
+    def test_patch_gaussian_splatting_reader_idempotent(self):
+        sample_code = (
+            "import os\n"
+            "def split_cams(cam_infos, eval, path, llffhold=8):\n"
+            "    if eval:\n"
+            "        train_cam_infos = [c for idx, c in enumerate(cam_infos) if idx % llffhold != 0]\n"
+            "        test_cam_infos = [c for idx, c in enumerate(cam_infos) if idx % llffhold == 0]\n"
+            "    else:\n"
+            "        train_cam_infos = cam_infos\n"
+            "        test_cam_infos = []\n"
+            "    return train_cam_infos, test_cam_infos\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gs_dir = Path(tmpdir)
+            (gs_dir / "scene").mkdir()
+            reader = gs_dir / "scene" / "dataset_readers.py"
+            reader.write_text(sample_code, encoding="utf-8")
+
+            self.assertTrue(patch_gaussian_splatting_reader(gs_dir))
+            self.assertFalse(patch_gaussian_splatting_reader(gs_dir))
+
+            ns = {}
+            exec(reader.read_text(encoding="utf-8"), ns)
+
+            class _Cam:
+                def __init__(self, name):
+                    self.image_path = f"/tmp/images/{name}"
+                    self.image_name = Path(name).stem
+
+            cams = [_Cam(f"frame_{i:04d}.png") for i in range(10)]
+            data_dir = gs_dir / "undist"
+            data_dir.mkdir()
+            (data_dir / "test_filenames.txt").write_text("frame_0001.png\nframe_0007.png\n", encoding="utf-8")
+            tr, te = ns["split_cams"](cams, True, str(data_dir))
+            self.assertEqual([c.image_name for c in te], ["frame_0001", "frame_0007"])
+            self.assertEqual(len(tr), 8)
+
+    def test_update_run_manifest_and_generate_tables_with_downstream_metrics(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            frame_dir = tmp / "frames_Downstream"
+            frame_dir.mkdir()
+            ev = tmp / "evidence"
+            rng = np.random.default_rng(7)
+            for i in range(64):
+                img = rng.integers(0, 255, size=(32, 32, 3), dtype=np.uint8)
+                cv2.imwrite(str(frame_dir / f"frame_{i:04d}.png"), img)
+
+            repo_root = Path(__file__).resolve().parents[1]
+            index_obj = run_scene_suite(
+                scene="DownScene",
+                frame_dir=frame_dir,
+                evidence_root=ev,
+                repo_root=repo_root,
+                methods=("proposed",),
+                fixed_k=10,
+                run_adaptive_matched=False,
+                seed=42,
+                feature_backend="synthetic",
+            )
+            run_id = next(iter(index_obj["runs"].keys()))
+            update_run_manifest_and_index(
+                evidence_root=ev,
+                run_id=run_id,
+                downstream_result={
+                    "executed": True,
+                    "success": True,
+                    "failure_code": None,
+                    "registered_frames": 10,
+                    "graph_components": 1,
+                    "colmap_wall_time_s": 45.2,
+                    "gs_wall_time_s": 360.0,
+                    "gs_peak_vram_mb": 6144.0,
+                    "test_metrics": {"psnr": 28.45, "ssim": 0.891, "lpips": 0.142, "l1": 0.021},
+                },
+                colmap_log="colmap ok\n",
+                gs_log="3dgs ok\n",
+            )
+            tables = generate_all_tables(ev, tmp / "gen")
+            fixed_tex = tables["fixed_budget"].read_text(encoding="utf-8")
+            eff_tex = tables["efficiency"].read_text(encoding="utf-8")
+            self.assertIn("28.45", fixed_tex)
+            self.assertIn("0.891", fixed_tex)
+            self.assertIn("0.142", fixed_tex)
+            self.assertIn("0.021", fixed_tex)
+            self.assertIn("45.2", eff_tex)
+            self.assertIn("360.0", eff_tex)
 
 
 if __name__ == "__main__":

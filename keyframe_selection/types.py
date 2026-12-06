@@ -80,6 +80,12 @@ class EmbeddingBatch:
     
     # Optional per-frame geometric features for K-means fusion, shape (N, D_g)
     geometry_point_features: Optional[NDArray[np.float32]] = None
+
+    # Spec per-frame aggregated geometry validity scores g_i in [0, 1], shape (N,)
+    geometry_frame_scores: Optional[NDArray[np.float64]] = None
+
+    # Spec positive frame quality scores q_i in [eps, 1], shape (N,)
+    quality_scores: Optional[NDArray[np.float64]] = None
     
     def __len__(self) -> int:
         return len(self.embeddings)
@@ -110,6 +116,9 @@ class TemporalAnalysisResult:
     
     # Soft segment boundaries (probabilities)
     segment_probs: Optional[NDArray[np.float64]] = None
+
+    # Percentile-normalized temporal-change signal delta_tilde_i in [0, 1], shape (N,)
+    delta_tilde: Optional[NDArray[np.float64]] = None
     
     @property
     def num_segments(self) -> int:
@@ -157,6 +166,12 @@ class DPPKernel:
     
     # Geometric similarity kernel (pairwise two-view proxy), optional
     geometric_kernel: Optional[NDArray[np.float64]] = None
+
+    # Spec unweighted convex similarity kernel S = 0.75 K_v + 0.25 K_t
+    similarity_kernel: Optional[NDArray[np.float64]] = None
+
+    # Kernel construction diagnostics (bandwidths, PSD jitter, asymmetry)
+    diagnostics: Optional[dict] = None
     
     # Bandwidth parameters used
     sigma_f: float = 0.0
@@ -186,6 +201,11 @@ class KeyframeResult:
     
     # Metadata from selection process
     metadata: dict = field(default_factory=dict)
+
+    # Spec feasibility and DP GapFill fallback flags
+    feasible: bool = True
+    used_fallback: bool = False
+    infeasible_reason: Optional[str] = None
     
     def __len__(self) -> int:
         return len(self.indices)

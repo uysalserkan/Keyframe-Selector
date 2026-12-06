@@ -1,0 +1,800 @@
+"""
+Downstream COLMAP + 3D Gaussian Splatting runner for AKFS Group 3 controlled benchmarks.
+
+Reads verified run manifests produced by `experiments/protocol_runner.py`, executes:
+  1. Standalone COLMAP reconstruction on ONLY the selected training frames.
+  2. Registration of the scene's predeclared common held-out test frames via
+     `colmap image_registrator` into the frozen training sparse model.
+  3. `colmap image_undistorter` + official `gaussian-splatting` (`train.py`, `render.py`,
+     `metrics.py`) evaluated strictly on `undistorted/test_filenames.txt`.
+  4. Manifest, metrics, log, and SHA-256 `evidence-index.json` updates + optional Drive sync.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+
+from experiments.protocol_runner import sha256_bytes, sha256_file, write_json_with_hash
+
+PATCH_MARKER = "# AKFS_COMMON_TEST_LIST_PATCH"
+
+
+def patch_gaussian_splatting_reader(gs_repo_dir: Path) -> bool:
+    """
+    Idempotently patch official `gaussian-splatting/scene/dataset_readers.py` so that
+    when `undistorted/test_filenames.txt` exists and `eval=True`, test_cam_infos are
+    partitioned strictly by that fixed common-test list instead of `idx % llffhold == 0`.
+    """
+    reader_path = gs_repo_dir / "scene" / "dataset_readers.py"
+    if not reader_path.exists():
+        raise FileNotFoundError(f"Missing dataset_readers.py at {reader_path}")
+
+    text = reader_path.read_text(encoding="utf-8")
+    if PATCH_MARKER in text:
+        return False
+
+    pattern = re.compile(
+        r"(?P<indent>[ \t]*)if eval:\n"
+        r"(?P=indent)(?P<sub1>[ \t]+)train_cam_infos = \[c for idx, c in enumerate\(cam_infos\) if idx % llffhold != 0\]\n"
+        r"(?P=indent)(?P=sub1)test_cam_infos = \[c for idx, c in enumerate\(cam_infos\) if idx % llffhold == 0\]\n"
+        r"(?P=indent)else:\n"
+        r"(?P=indent)(?P=sub1)train_cam_infos = cam_infos\n"
+        r"(?P=indent)(?P=sub1)test_cam_infos = \[\]"
+    )
+
+    def _repl(match: re.Match[str]) -> str:
+        ind = match.group("indent")
+        sub = match.group("sub1")
+        i2 = ind + sub
+        i3 = i2 + sub
+        return (
+            f"{ind}if eval:\n"
+            f"{i2}{PATCH_MARKER}\n"
+            f"{i2}_akfs_test_list = os.path.join(path, \"test_filenames.txt\")\n"
+            f"{i2}if os.path.exists(_akfs_test_list):\n"
+            f"{i3}with open(_akfs_test_list, \"r\", encoding=\"utf-8\") as _f:\n"
+            f"{i3}{sub}_test_names = {{ln.strip() for ln in _f if ln.strip()}}\n"
+            f"{i3}_test_stems = {{os.path.splitext(n)[0] for n in _test_names}}\n"
+            f"{i3}def _is_akfs_test(cam):\n"
+            f"{i3}{sub}bn = os.path.basename(cam.image_path)\n"
+            f"{i3}{sub}return (bn in _test_names) or (cam.image_name in _test_names) or (cam.image_name in _test_stems)\n"
+            f"{i3}train_cam_infos = [c for c in cam_infos if not _is_akfs_test(c)]\n"
+            f"{i3}test_cam_infos = [c for c in cam_infos if _is_akfs_test(c)]\n"
+            f"{i3}if not test_cam_infos:\n"
+            f"{i3}{sub}raise RuntimeError(f\"No common-test cameras matched {{_akfs_test_list}}\")\n"
+            f"{i2}else:\n"
+            f"{i3}train_cam_infos = [c for idx, c in enumerate(cam_infos) if idx % llffhold != 0]\n"
+            f"{i3}test_cam_infos = [c for idx, c in enumerate(cam_infos) if idx % llffhold == 0]\n"
+            f"{ind}else:\n"
+            f"{i2}train_cam_infos = cam_infos\n"
+            f"{i2}test_cam_infos = []"
+        )
+
+    new_text, n_subs = pattern.subn(_repl, text, count=1)
+    if n_subs != 1:
+        raise RuntimeError(f"Could not locate expected `if eval:` block in {reader_path}")
+
+    reader_path.write_text(new_text, encoding="utf-8")
+    return True
+
+
+def read_colmap_images_bin_count(images_path: Path) -> int:
+    """Return number of registered images from COLMAP `images.bin` or `images.txt`."""
+    if images_path.name == "images.bin" and images_path.exists():
+        with images_path.open("rb") as f:
+            header = f.read(8)
+        if len(header) < 8:
+            return 0
+        return int(struct.unpack("<Q", header)[0])
+    if images_path.name == "images.txt" and images_path.exists():
+        lines = [
+            ln for ln in images_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        return len(lines) // 2
+    return 0
+
+
+def inspect_colmap_sparse_dir(sparse_dir: Path) -> Dict[str, Any]:
+    """Inspect numbered COLMAP sparse submodels (`0`, `1`, ...) and pick the largest."""
+    if not sparse_dir.exists():
+        return {
+            "graph_components": 0,
+            "best_model_dir": None,
+            "registered_frames": 0,
+            "per_component_counts": {},
+        }
+
+    per_component: Dict[str, int] = {}
+    best_name: Optional[str] = None
+    best_count = -1
+
+    for sub in sorted(sparse_dir.iterdir()):
+        if not sub.is_dir() or not sub.name.isdigit():
+            continue
+        img_bin = sub / "images.bin"
+        img_txt = sub / "images.txt"
+        cnt = read_colmap_images_bin_count(img_bin if img_bin.exists() else img_txt)
+        per_component[sub.name] = cnt
+        if cnt > best_count:
+            best_count = cnt
+            best_name = sub.name
+
+    return {
+        "graph_components": len(per_component),
+        "best_model_dir": str(sparse_dir / best_name) if best_name is not None else None,
+        "registered_frames": max(0, best_count) if best_name is not None else 0,
+        "per_component_counts": per_component,
+    }
+
+
+def compute_test_l1(gs_out_dir: Path, iteration: int = 30000) -> Optional[float]:
+    """Compute mean pixel L1 error in [0, 1] across rendered vs GT test views."""
+    renders_dir = gs_out_dir / "test" / f"ours_{iteration}" / "renders"
+    gt_dir = gs_out_dir / "test" / f"ours_{iteration}" / "gt"
+    if not renders_dir.exists() or not gt_dir.exists():
+        return None
+
+    render_files = sorted(renders_dir.glob("*.png"))
+    if not render_files:
+        return None
+
+    l1_vals: List[float] = []
+    for r_path in render_files:
+        g_path = gt_dir / r_path.name
+        if not g_path.exists():
+            continue
+        r_img = cv2.imread(str(r_path), cv2.IMREAD_COLOR)
+        g_img = cv2.imread(str(g_path), cv2.IMREAD_COLOR)
+        if r_img is None or g_img is None or r_img.shape != g_img.shape:
+            continue
+        diff = np.abs(r_img.astype(np.float32) - g_img.astype(np.float32)) / 255.0
+        l1_vals.append(float(np.mean(diff)))
+
+    return float(np.mean(l1_vals)) if l1_vals else None
+
+
+def _run_cmd(
+    cmd: Sequence[str],
+    cwd: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    timeout_s: Optional[int] = None,
+) -> Tuple[int, str, float]:
+    merged_env = os.environ.copy()
+    merged_env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    if env:
+        merged_env.update(env)
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            cwd=str(cwd) if cwd else None,
+            env=merged_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout_s,
+        )
+        return proc.returncode, proc.stdout, time.perf_counter() - t0
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        return 124, out + f"\n[TIMEOUT after {timeout_s}s]\n", time.perf_counter() - t0
+
+
+def _symlink_or_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    try:
+        dst.symlink_to(src.resolve())
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _query_gpu_peak_mb() -> Optional[float]:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        vals = [float(x.strip()) for x in out.splitlines() if x.strip()]
+        return max(vals) if vals else None
+    except Exception:
+        return None
+
+
+def _colmap_cmd(base_args: Sequence[str], use_xvfb: bool) -> List[str]:
+    if use_xvfb and shutil.which("xvfb-run"):
+        return ["xvfb-run", "-a", *base_args]
+    return list(base_args)
+
+
+def run_colmap_and_register_test(
+    *,
+    frame_dir: Path,
+    split_manifest: Dict[str, Any],
+    selected_source_ids: Sequence[int],
+    work_dir: Path,
+    use_gpu: bool = True,
+    min_registered: int = 3,
+    colmap_timeout_s: int = 1800,
+) -> Tuple[Dict[str, Any], str]:
+    """
+    Run COLMAP on selected training frames, inspect sparse models, register common
+    held-out test frames into the frozen best sparse model, and undistort.
+    """
+    if work_dir.exists():
+        shutil.rmtree(work_dir)
+    train_dir = work_dir / "train_images"
+    all_dir = work_dir / "all_images"
+    sparse_dir = work_dir / "sparse"
+    sparse_test_dir = work_dir / "sparse_with_test"
+    undist_dir = work_dir / "undistorted"
+    train_dir.mkdir(parents=True, exist_ok=True)
+    all_dir.mkdir(parents=True, exist_ok=True)
+    sparse_dir.mkdir(parents=True, exist_ok=True)
+    sparse_test_dir.mkdir(parents=True, exist_ok=True)
+
+    frames_by_id = {int(e["frame_id"]): e for e in split_manifest["frames"]}
+    train_names: List[str] = []
+    for fid in selected_source_ids:
+        fname = frames_by_id[int(fid)]["filename"]
+        src = frame_dir / fname
+        _symlink_or_copy(src, train_dir / fname)
+        _symlink_or_copy(src, all_dir / fname)
+        train_names.append(fname)
+
+    test_names: List[str] = []
+    for fid in split_manifest["test_frame_ids"]:
+        fname = frames_by_id[int(fid)]["filename"]
+        src = frame_dir / fname
+        _symlink_or_copy(src, all_dir / fname)
+        test_names.append(fname)
+
+    db_path = work_dir / "database.db"
+    logs: List[str] = []
+    total_time = 0.0
+    gpu_flag = "1" if use_gpu else "0"
+    use_xvfb = False
+
+    # Step 1: feature_extractor (retry on CPU + xvfb if headless GPU fails)
+    rc, out, dt = _run_cmd(
+        [
+            "colmap", "feature_extractor",
+            "--database_path", str(db_path),
+            "--image_path", str(train_dir),
+            "--ImageReader.single_camera", "1",
+            "--ImageReader.camera_model", "PINHOLE",
+            "--SiftExtraction.use_gpu", gpu_flag,
+            "--SiftExtraction.max_num_features", "8192",
+        ],
+        timeout_s=colmap_timeout_s,
+    )
+    total_time += dt
+    logs.append(f"=== feature_extractor (rc={rc}, {dt:.2f}s) ===\n{out}")
+    if rc != 0 and use_gpu:
+        if db_path.exists():
+            db_path.unlink()
+        gpu_flag = "0"
+        use_xvfb = True
+        rc, out, dt = _run_cmd(
+            _colmap_cmd(
+                [
+                    "colmap", "feature_extractor",
+                    "--database_path", str(db_path),
+                    "--image_path", str(train_dir),
+                    "--ImageReader.single_camera", "1",
+                    "--ImageReader.camera_model", "PINHOLE",
+                    "--SiftExtraction.use_gpu", "0",
+                    "--SiftExtraction.max_num_features", "8192",
+                ],
+                use_xvfb=True,
+            ),
+            timeout_s=colmap_timeout_s,
+        )
+        total_time += dt
+        logs.append(f"=== feature_extractor CPU+xvfb retry (rc={rc}, {dt:.2f}s) ===\n{out}")
+
+    if rc != 0:
+        return {
+            "success": False,
+            "failure_code": "colmap_feature_extraction_failed",
+            "colmap_wall_time_s": round(total_time, 4),
+            "registered_frames": 0,
+            "graph_components": 0,
+            "test_registered_frames": 0,
+        }, "\n".join(logs)
+
+    # Step 2: exhaustive_matcher
+    rc, out, dt = _run_cmd(
+        _colmap_cmd(
+            [
+                "colmap", "exhaustive_matcher",
+                "--database_path", str(db_path),
+                "--SiftMatching.use_gpu", gpu_flag,
+            ],
+            use_xvfb=use_xvfb,
+        ),
+        timeout_s=colmap_timeout_s,
+    )
+    total_time += dt
+    logs.append(f"=== exhaustive_matcher (rc={rc}, {dt:.2f}s) ===\n{out}")
+    if rc != 0:
+        return {
+            "success": False,
+            "failure_code": "colmap_matching_failed",
+            "colmap_wall_time_s": round(total_time, 4),
+            "registered_frames": 0,
+            "graph_components": 0,
+            "test_registered_frames": 0,
+        }, "\n".join(logs)
+
+    # Step 3: mapper
+    rc, out, dt = _run_cmd(
+        _colmap_cmd(
+            [
+                "colmap", "mapper",
+                "--database_path", str(db_path),
+                "--image_path", str(train_dir),
+                "--output_path", str(sparse_dir),
+            ],
+            use_xvfb=use_xvfb,
+        ),
+        timeout_s=colmap_timeout_s,
+    )
+    total_time += dt
+    logs.append(f"=== mapper (rc={rc}, {dt:.2f}s) ===\n{out}")
+
+    sparse_info = inspect_colmap_sparse_dir(sparse_dir)
+    if rc != 0 or sparse_info["best_model_dir"] is None:
+        return {
+            "success": False,
+            "failure_code": "colmap_no_model",
+            "colmap_wall_time_s": round(total_time, 4),
+            "registered_frames": sparse_info["registered_frames"],
+            "graph_components": sparse_info["graph_components"],
+            "test_registered_frames": 0,
+        }, "\n".join(logs)
+
+    if sparse_info["registered_frames"] < min_registered:
+        return {
+            "success": False,
+            "failure_code": "colmap_low_registration",
+            "colmap_wall_time_s": round(total_time, 4),
+            "registered_frames": sparse_info["registered_frames"],
+            "graph_components": sparse_info["graph_components"],
+            "test_registered_frames": 0,
+        }, "\n".join(logs)
+
+    # Step 4: Register common held-out test frames into frozen best sparse model
+    db_eval_path = work_dir / "database_eval.db"
+    shutil.copy2(db_path, db_eval_path)
+    test_list_path = work_dir / "test_list.txt"
+    test_list_path.write_text("\n".join(test_names) + "\n", encoding="utf-8")
+
+    rc, out, dt = _run_cmd(
+        _colmap_cmd(
+            [
+                "colmap", "feature_extractor",
+                "--database_path", str(db_eval_path),
+                "--image_path", str(all_dir),
+                "--image_list_path", str(test_list_path),
+                "--ImageReader.single_camera", "1",
+                "--ImageReader.camera_model", "PINHOLE",
+                "--SiftExtraction.use_gpu", gpu_flag,
+                "--SiftExtraction.max_num_features", "8192",
+            ],
+            use_xvfb=use_xvfb,
+        ),
+        timeout_s=colmap_timeout_s,
+    )
+    total_time += dt
+    logs.append(f"=== test feature_extractor (rc={rc}, {dt:.2f}s) ===\n{out}")
+
+    rc, out, dt = _run_cmd(
+        _colmap_cmd(
+            [
+                "colmap", "exhaustive_matcher",
+                "--database_path", str(db_eval_path),
+                "--SiftMatching.use_gpu", gpu_flag,
+            ],
+            use_xvfb=use_xvfb,
+        ),
+        timeout_s=colmap_timeout_s,
+    )
+    total_time += dt
+    logs.append(f"=== test exhaustive_matcher (rc={rc}, {dt:.2f}s) ===\n{out}")
+
+    rc, out, dt = _run_cmd(
+        _colmap_cmd(
+            [
+                "colmap", "image_registrator",
+                "--database_path", str(db_eval_path),
+                "--input_path", str(sparse_info["best_model_dir"]),
+                "--output_path", str(sparse_test_dir),
+            ],
+            use_xvfb=use_xvfb,
+        ),
+        timeout_s=colmap_timeout_s,
+    )
+    total_time += dt
+    logs.append(f"=== image_registrator (rc={rc}, {dt:.2f}s) ===\n{out}")
+
+    reg_bin = sparse_test_dir / "images.bin"
+    reg_txt = sparse_test_dir / "images.txt"
+    total_with_test = read_colmap_images_bin_count(reg_bin if reg_bin.exists() else reg_txt)
+    test_registered = max(0, total_with_test - sparse_info["registered_frames"])
+    if rc != 0 or test_registered == 0:
+        return {
+            "success": False,
+            "failure_code": "colmap_test_registration_failed",
+            "colmap_wall_time_s": round(total_time, 4),
+            "registered_frames": sparse_info["registered_frames"],
+            "graph_components": sparse_info["graph_components"],
+            "test_registered_frames": test_registered,
+        }, "\n".join(logs)
+
+    # Step 5: Undistort combined sparse model
+    rc, out, dt = _run_cmd(
+        _colmap_cmd(
+            [
+                "colmap", "image_undistorter",
+                "--image_path", str(all_dir),
+                "--input_path", str(sparse_test_dir),
+                "--output_path", str(undist_dir),
+                "--output_type", "COLMAP",
+            ],
+            use_xvfb=use_xvfb,
+        ),
+        timeout_s=colmap_timeout_s,
+    )
+    total_time += dt
+    logs.append(f"=== image_undistorter (rc={rc}, {dt:.2f}s) ===\n{out}")
+    if rc != 0 or not (undist_dir / "images").exists():
+        return {
+            "success": False,
+            "failure_code": "colmap_undistort_failed",
+            "colmap_wall_time_s": round(total_time, 4),
+            "registered_frames": sparse_info["registered_frames"],
+            "graph_components": sparse_info["graph_components"],
+            "test_registered_frames": test_registered,
+        }, "\n".join(logs)
+
+    (undist_dir / "test_filenames.txt").write_text("\n".join(test_names) + "\n", encoding="utf-8")
+
+    return {
+        "success": True,
+        "failure_code": None,
+        "colmap_wall_time_s": round(total_time, 4),
+        "registered_frames": sparse_info["registered_frames"],
+        "graph_components": sparse_info["graph_components"],
+        "per_component_counts": sparse_info["per_component_counts"],
+        "test_registered_frames": test_registered,
+        "total_test_frames": len(test_names),
+        "undistorted_dir": str(undist_dir),
+    }, "\n".join(logs)
+
+
+def run_3dgs_train_and_eval(
+    *,
+    gs_repo_dir: Path,
+    undistorted_dir: Path,
+    gs_out_dir: Path,
+    iterations: int = 30000,
+    timeout_s: int = 3600,
+) -> Tuple[Dict[str, Any], str]:
+    """Run official 3DGS train.py, render.py (--skip_train), and metrics.py."""
+    patch_gaussian_splatting_reader(gs_repo_dir)
+    if gs_out_dir.exists():
+        shutil.rmtree(gs_out_dir)
+    gs_out_dir.mkdir(parents=True, exist_ok=True)
+
+    logs: List[str] = []
+    total_time = 0.0
+    test_iters = sorted({min(7000, iterations), iterations})
+    train_cmd = [
+        sys.executable, str(gs_repo_dir / "train.py"),
+        "-s", str(undistorted_dir),
+        "-m", str(gs_out_dir),
+        "--eval",
+        "--iterations", str(iterations),
+        "--test_iterations", *[str(it) for it in test_iters],
+        "--save_iterations", str(iterations),
+    ]
+    rc, out, dt = _run_cmd(train_cmd, cwd=gs_repo_dir, timeout_s=timeout_s)
+    total_time += dt
+    peak_vram = _query_gpu_peak_mb()
+    logs.append(f"=== 3DGS train.py (rc={rc}, {dt:.2f}s) ===\n{out}")
+    if rc != 0:
+        return {
+            "success": False,
+            "failure_code": "3dgs_train_failed",
+            "gs_wall_time_s": round(total_time, 4),
+            "gs_peak_vram_mb": peak_vram,
+            "test_metrics": {},
+        }, "\n".join(logs)
+
+    rc, out, dt = _run_cmd(
+        [sys.executable, str(gs_repo_dir / "render.py"), "-m", str(gs_out_dir), "--skip_train", "--iteration", str(iterations)],
+        cwd=gs_repo_dir,
+        timeout_s=timeout_s,
+    )
+    total_time += dt
+    logs.append(f"=== 3DGS render.py (rc={rc}, {dt:.2f}s) ===\n{out}")
+    if rc != 0:
+        return {
+            "success": False,
+            "failure_code": "3dgs_render_failed",
+            "gs_wall_time_s": round(total_time, 4),
+            "gs_peak_vram_mb": peak_vram,
+            "test_metrics": {},
+        }, "\n".join(logs)
+
+    rc, out, dt = _run_cmd(
+        [sys.executable, str(gs_repo_dir / "metrics.py"), "-m", str(gs_out_dir)],
+        cwd=gs_repo_dir,
+        timeout_s=timeout_s,
+    )
+    total_time += dt
+    logs.append(f"=== 3DGS metrics.py (rc={rc}, {dt:.2f}s) ===\n{out}")
+    results_path = gs_out_dir / "results.json"
+    if rc != 0 or not results_path.exists():
+        return {
+            "success": False,
+            "failure_code": "3dgs_metrics_failed",
+            "gs_wall_time_s": round(total_time, 4),
+            "gs_peak_vram_mb": peak_vram,
+            "test_metrics": {},
+        }, "\n".join(logs)
+
+    raw_res = json.loads(results_path.read_text(encoding="utf-8"))
+    key = f"ours_{iterations}"
+    if key not in raw_res and raw_res:
+        key = next(iter(raw_res.keys()))
+    entry = raw_res.get(key, {})
+    l1_val = compute_test_l1(gs_out_dir, iteration=iterations)
+
+    test_metrics = {
+        "psnr": float(entry["PSNR"]) if "PSNR" in entry else None,
+        "ssim": float(entry["SSIM"]) if "SSIM" in entry else None,
+        "lpips": float(entry["LPIPS"]) if "LPIPS" in entry else None,
+        "l1": l1_val,
+    }
+    return {
+        "success": True,
+        "failure_code": None,
+        "gs_wall_time_s": round(total_time, 4),
+        "gs_peak_vram_mb": peak_vram,
+        "iterations": iterations,
+        "test_metrics": test_metrics,
+    }, "\n".join(logs)
+
+
+def update_run_manifest_and_index(
+    evidence_root: Path,
+    run_id: str,
+    downstream_result: Dict[str, Any],
+    colmap_log: Optional[str] = None,
+    gs_log: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Update metrics, logs, manifest, and evidence-index.json with fresh SHA-256 hashes."""
+    index_path = evidence_root / "evidence-index.json"
+    index_obj = json.loads(index_path.read_text(encoding="utf-8"))
+    if run_id not in index_obj["runs"]:
+        raise KeyError(f"Run {run_id} not found in {index_path}")
+
+    man_rel = Path(index_obj["runs"][run_id]["manifest_path"])
+    man_path = evidence_root / man_rel
+    man = json.loads(man_path.read_text(encoding="utf-8"))
+
+    scene, method, budget_label, seed_str = man["scene"], man["method"], man["budget_label"], str(man["seed"])
+    log_dir = evidence_root / "logs" / scene / method / budget_label / seed_str
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    if colmap_log is not None:
+        c_rel = Path("logs") / scene / method / budget_label / seed_str / "colmap.log"
+        c_bytes = colmap_log.encode("utf-8")
+        (evidence_root / c_rel).write_bytes(c_bytes)
+        man["artifacts"]["colmap_log"] = {"path": str(c_rel), "sha256": sha256_bytes(c_bytes)}
+
+    if gs_log is not None:
+        g_rel = Path("logs") / scene / method / budget_label / seed_str / "gs.log"
+        g_bytes = gs_log.encode("utf-8")
+        (evidence_root / g_rel).write_bytes(g_bytes)
+        man["artifacts"]["gs_log"] = {"path": str(g_rel), "sha256": sha256_bytes(g_bytes)}
+
+    met_rel = Path(man["artifacts"]["metrics"]["path"])
+    met_path = evidence_root / met_rel
+    met = json.loads(met_path.read_text(encoding="utf-8"))
+    met["downstream_colmap_3dgs"] = downstream_result
+    met_sha = write_json_with_hash(met_path, met)
+    man["artifacts"]["metrics"]["sha256"] = met_sha
+
+    reg_frames = downstream_result.get("registered_frames")
+    man["counts"]["usable_frames"] = man["counts"]["selected_frames"]
+    man["counts"]["registered_frames"] = reg_frames
+    man["timing"]["colmap_wall_time_seconds"] = downstream_result.get("colmap_wall_time_s")
+    man["timing"]["gs_wall_time_seconds"] = downstream_result.get("gs_wall_time_s")
+    man["timing"]["gs_peak_vram_mb"] = downstream_result.get("gs_peak_vram_mb")
+
+    if downstream_result.get("executed") and not downstream_result.get("success", False):
+        man["status"] = "failed"
+        man["failure_code"] = downstream_result.get("failure_code")
+    elif downstream_result.get("executed") and downstream_result.get("success", False):
+        man["status"] = "ok"
+        man["failure_code"] = None
+
+    man_sha = write_json_with_hash(man_path, man)
+    index_obj["runs"][run_id]["manifest_sha256"] = man_sha
+    index_obj["runs"][run_id]["status"] = man["status"]
+    write_json_with_hash(index_path, index_obj)
+    return man
+
+
+def sync_evidence_to_drive(local_evidence_root: Path, drive_evidence_root: Path) -> None:
+    """Safely mirror lightweight JSON manifests, metrics, splits, configs, and logs to Drive."""
+    drive_evidence_root.mkdir(parents=True, exist_ok=True)
+    for item in local_evidence_root.rglob("*"):
+        if item.is_dir():
+            continue
+        rel = item.relative_to(local_evidence_root)
+        dst = drive_evidence_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, dst)
+
+
+def process_scene_downstream(
+    *,
+    evidence_root: Path,
+    frame_dir: Path,
+    scene: str,
+    gs_repo_dir: Path,
+    work_root: Path,
+    drive_sync_root: Optional[Path] = None,
+    iterations: int = 30000,
+    use_gpu: bool = True,
+    skip_completed: bool = True,
+    cleanup_work: bool = True,
+    only_runs: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Execute COLMAP + 3DGS sequentially for all eligible runs of `scene`."""
+    index_obj = json.loads((evidence_root / "evidence-index.json").read_text(encoding="utf-8"))
+    split_path = evidence_root / index_obj["splits"][scene]["path"]
+    split_manifest = json.loads(split_path.read_text(encoding="utf-8"))
+
+    completed: List[str] = []
+    for run_id, meta in sorted(index_obj["runs"].items()):
+        if not run_id.startswith(f"{scene}/"):
+            continue
+        if only_runs and run_id not in only_runs:
+            continue
+
+        man = json.loads((evidence_root / meta["manifest_path"]).read_text(encoding="utf-8"))
+        met = json.loads((evidence_root / man["artifacts"]["metrics"]["path"]).read_text(encoding="utf-8"))
+        ds_prev = met.get("downstream_colmap_3dgs", {})
+
+        if skip_completed and ds_prev.get("executed"):
+            print(f"[SKIP] {run_id} already executed (success={ds_prev.get('success')})")
+            continue
+
+        if man["status"] == "infeasible":
+            print(f"[SKIP] {run_id} is selection-infeasible ({man.get('failure_code')})")
+            continue
+
+        print(f"[RUN ] {run_id} (K={man['counts']['selected_frames']})")
+        run_work = work_root / run_id.replace("/", "__")
+        colmap_res, colmap_log = run_colmap_and_register_test(
+            frame_dir=frame_dir,
+            split_manifest=split_manifest,
+            selected_source_ids=man["selected_source_frame_ids"],
+            work_dir=run_work,
+            use_gpu=use_gpu,
+        )
+
+        gs_log: Optional[str] = None
+        if not colmap_res["success"]:
+            downstream_payload = {
+                "executed": True,
+                "success": False,
+                "failure_code": colmap_res["failure_code"],
+                "registered_frames": colmap_res.get("registered_frames", 0),
+                "graph_components": colmap_res.get("graph_components", 0),
+                "test_registered_frames": colmap_res.get("test_registered_frames", 0),
+                "colmap_wall_time_s": colmap_res.get("colmap_wall_time_s"),
+                "gs_wall_time_s": None,
+                "gs_peak_vram_mb": None,
+                "test_metrics": {},
+            }
+        else:
+            gs_out_dir = run_work / "gs_out"
+            gs_res, gs_log = run_3dgs_train_and_eval(
+                gs_repo_dir=gs_repo_dir,
+                undistorted_dir=Path(colmap_res["undistorted_dir"]),
+                gs_out_dir=gs_out_dir,
+                iterations=iterations,
+            )
+            downstream_payload = {
+                "executed": True,
+                "success": gs_res["success"],
+                "failure_code": gs_res["failure_code"],
+                "registered_frames": colmap_res["registered_frames"],
+                "graph_components": colmap_res["graph_components"],
+                "per_component_counts": colmap_res.get("per_component_counts", {}),
+                "test_registered_frames": colmap_res["test_registered_frames"],
+                "total_test_frames": colmap_res["total_test_frames"],
+                "colmap_wall_time_s": colmap_res["colmap_wall_time_s"],
+                "gs_wall_time_s": gs_res["gs_wall_time_s"],
+                "gs_peak_vram_mb": gs_res["gs_peak_vram_mb"],
+                "iterations": iterations,
+                "test_metrics": gs_res["test_metrics"],
+            }
+
+        update_run_manifest_and_index(
+            evidence_root=evidence_root,
+            run_id=run_id,
+            downstream_result=downstream_payload,
+            colmap_log=colmap_log,
+            gs_log=gs_log,
+        )
+        completed.append(run_id)
+        if drive_sync_root is not None:
+            sync_evidence_to_drive(evidence_root, drive_sync_root)
+        if cleanup_work and run_work.exists():
+            shutil.rmtree(run_work)
+
+        print(
+            f"[DONE] {run_id}: success={downstream_payload['success']} "
+            f"reg={downstream_payload['registered_frames']} "
+            f"psnr={downstream_payload['test_metrics'].get('psnr')}"
+        )
+
+    return completed
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="AKFS Group 3 downstream COLMAP + 3DGS runner")
+    parser.add_argument("--evidence-root", required=True, type=Path)
+    parser.add_argument("--frame-dir", required=True, type=Path)
+    parser.add_argument("--scene", required=True, type=str)
+    parser.add_argument("--gs-repo", required=True, type=Path)
+    parser.add_argument("--work-root", type=Path, default=Path("/content/local_work/runs"))
+    parser.add_argument("--drive-sync-root", type=Path, default=None)
+    parser.add_argument("--iterations", type=int, default=30000)
+    parser.add_argument("--cpu-colmap", action="store_true")
+    parser.add_argument("--no-skip-completed", action="store_true")
+    parser.add_argument("--keep-work", action="store_true")
+    parser.add_argument("--only-runs", type=str, default=None)
+    args = parser.parse_args()
+
+    only_runs = [r.strip() for r in args.only_runs.split(",") if r.strip()] if args.only_runs else None
+    process_scene_downstream(
+        evidence_root=args.evidence_root,
+        frame_dir=args.frame_dir,
+        scene=args.scene,
+        gs_repo_dir=args.gs_repo,
+        work_root=args.work_root,
+        drive_sync_root=args.drive_sync_root,
+        iterations=args.iterations,
+        use_gpu=not args.cpu_colmap,
+        skip_completed=not args.no_skip_completed,
+        cleanup_work=not args.keep_work,
+        only_runs=only_runs,
+    )
+
+
+if __name__ == "__main__":
+    main()
