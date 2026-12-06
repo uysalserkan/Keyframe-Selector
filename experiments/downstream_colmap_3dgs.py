@@ -27,6 +27,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from experiments.protocol_runner import sha256_bytes, sha256_file, write_json_with_hash
 
 PATCH_MARKER = "# AKFS_COMMON_TEST_LIST_PATCH"
@@ -37,6 +41,7 @@ def patch_gaussian_splatting_reader(gs_repo_dir: Path) -> bool:
     Idempotently patch official `gaussian-splatting/scene/dataset_readers.py` so that
     when `undistorted/test_filenames.txt` exists and `eval=True`, test_cam_infos are
     partitioned strictly by that fixed common-test list instead of `idx % llffhold == 0`.
+    Supports both modern (`test_cam_names_list`) and classic (`train_cam_infos`) variants.
     """
     reader_path = gs_repo_dir / "scene" / "dataset_readers.py"
     if not reader_path.exists():
@@ -46,7 +51,53 @@ def patch_gaussian_splatting_reader(gs_repo_dir: Path) -> bool:
     if PATCH_MARKER in text:
         return False
 
-    pattern = re.compile(
+    modern_pattern = re.compile(
+        r"(?P<indent>[ \t]*)if eval:\n"
+        r"(?P<eval_body>(?:.*\n)+?)"
+        r"(?P=indent)else:\n"
+        r"(?P=indent)(?P<sub1>[ \t]+)test_cam_names_list = \[\]"
+    )
+
+    def _repl_modern(match: re.Match[str]) -> str:
+        ind = match.group("indent")
+        sub = match.group("sub1")
+        i2 = ind + sub
+        i3 = i2 + sub
+        eval_body = match.group("eval_body")
+        reindented_lines = [
+            f"{sub}{ln}" if ln.strip() else ln
+            for ln in eval_body.splitlines()
+        ]
+        reindented_body = "\n".join(reindented_lines)
+        return (
+            f"{ind}if eval:\n"
+            f"{i2}{PATCH_MARKER}\n"
+            f"{i2}_akfs_test_list = os.path.join(path, \"test_filenames.txt\")\n"
+            f"{i2}if os.path.exists(_akfs_test_list):\n"
+            f"{i3}with open(_akfs_test_list, \"r\", encoding=\"utf-8\") as _f:\n"
+            f"{i3}{sub}_raw_names = {{ln.strip() for ln in _f if ln.strip()}}\n"
+            f"{i3}_raw_stems = {{os.path.splitext(n)[0] for n in _raw_names}}\n"
+            f"{i3}test_cam_names_list = [\n"
+            f"{i3}{sub}cam_extrinsics[cam_id].name\n"
+            f"{i3}{sub}for cam_id in cam_extrinsics\n"
+            f"{i3}{sub}if (cam_extrinsics[cam_id].name in _raw_names)\n"
+            f"{i3}{sub}or (os.path.basename(cam_extrinsics[cam_id].name) in _raw_names)\n"
+            f"{i3}{sub}or (os.path.splitext(os.path.basename(cam_extrinsics[cam_id].name))[0] in _raw_stems)\n"
+            f"{i3}]\n"
+            f"{i3}if not test_cam_names_list:\n"
+            f"{i3}{sub}raise RuntimeError(f\"No common-test cameras matched {{_akfs_test_list}}\")\n"
+            f"{i2}else:\n"
+            f"{reindented_body}\n"
+            f"{ind}else:\n"
+            f"{i2}test_cam_names_list = []"
+        )
+
+    new_text, n_subs = modern_pattern.subn(_repl_modern, text, count=1)
+    if n_subs == 1:
+        reader_path.write_text(new_text, encoding="utf-8")
+        return True
+
+    classic_pattern = re.compile(
         r"(?P<indent>[ \t]*)if eval:\n"
         r"(?P=indent)(?P<sub1>[ \t]+)train_cam_infos = \[c for idx, c in enumerate\(cam_infos\) if idx % llffhold != 0\]\n"
         r"(?P=indent)(?P=sub1)test_cam_infos = \[c for idx, c in enumerate\(cam_infos\) if idx % llffhold == 0\]\n"
@@ -55,7 +106,7 @@ def patch_gaussian_splatting_reader(gs_repo_dir: Path) -> bool:
         r"(?P=indent)(?P=sub1)test_cam_infos = \[\]"
     )
 
-    def _repl(match: re.Match[str]) -> str:
+    def _repl_classic(match: re.Match[str]) -> str:
         ind = match.group("indent")
         sub = match.group("sub1")
         i2 = ind + sub
@@ -83,12 +134,56 @@ def patch_gaussian_splatting_reader(gs_repo_dir: Path) -> bool:
             f"{i2}test_cam_infos = []"
         )
 
-    new_text, n_subs = pattern.subn(_repl, text, count=1)
+    new_text, n_subs = classic_pattern.subn(_repl_classic, text, count=1)
     if n_subs != 1:
         raise RuntimeError(f"Could not locate expected `if eval:` block in {reader_path}")
 
     reader_path.write_text(new_text, encoding="utf-8")
     return True
+
+
+def patch_diff_gaussian_rasterization_for_modern_cuda(dgr_dir: Path) -> bool:
+    """
+    Idempotently patch `diff-gaussian-rasterization` for CUDA 13 / GCC 13+ / PyTorch 2.x:
+      1. Add `#include <cstdint>` to `cuda_rasterizer/{rasterizer_impl.h,forward.h,backward.h}`.
+      2. Replace removed `Tensor::data<T>()` calls in `rasterize_points.cu` with `data_ptr<T>()`.
+    """
+    changed = False
+
+    header_rel_paths = (
+        Path("cuda_rasterizer") / "rasterizer_impl.h",
+        Path("cuda_rasterizer") / "forward.h",
+        Path("cuda_rasterizer") / "backward.h",
+    )
+    for rel in header_rel_paths:
+        hpath = dgr_dir / rel
+        if not hpath.exists():
+            continue
+        htext = hpath.read_text(encoding="utf-8")
+        if "#include <cstdint>" in htext or "#include <stdint.h>" in htext:
+            continue
+        if "#pragma once" in htext:
+            new_htext = htext.replace("#pragma once", "#pragma once\n#include <cstdint>", 1)
+        else:
+            guard_match = re.search(r"(#define\s+\S+_H_INCLUDED\b[^\n]*\n)", htext)
+            if guard_match:
+                idx = guard_match.end()
+                new_htext = htext[:idx] + "#include <cstdint>\n" + htext[idx:]
+            else:
+                new_htext = "#include <cstdint>\n" + htext
+        if new_htext != htext:
+            hpath.write_text(new_htext, encoding="utf-8")
+            changed = True
+
+    cu_path = dgr_dir / "rasterize_points.cu"
+    if cu_path.exists():
+        cutext = cu_path.read_text(encoding="utf-8")
+        new_cutext = re.sub(r"\.data<(float|int|bool)>\(\)", r".data_ptr<\1>()", cutext)
+        if new_cutext != cutext:
+            cu_path.write_text(new_cutext, encoding="utf-8")
+            changed = True
+
+    return changed
 
 
 def read_colmap_images_bin_count(images_path: Path) -> int:

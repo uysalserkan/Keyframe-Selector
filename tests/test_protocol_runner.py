@@ -23,6 +23,7 @@ import numpy as np
 
 from experiments.downstream_colmap_3dgs import (
     inspect_colmap_sparse_dir,
+    patch_diff_gaussian_rasterization_for_modern_cuda,
     patch_gaussian_splatting_reader,
     update_run_manifest_and_index,
 )
@@ -196,6 +197,81 @@ class TestProtocolRunnerM3(unittest.TestCase):
             tr, te = ns["split_cams"](cams, True, str(data_dir))
             self.assertEqual([c.image_name for c in te], ["frame_0001", "frame_0007"])
             self.assertEqual(len(tr), 8)
+
+    def test_patch_gaussian_splatting_reader_modern_variant(self):
+        modern_code = (
+            "import os\n"
+            "def split_modern(cam_extrinsics, eval, path, llffhold=8):\n"
+            "    if eval:\n"
+            "        if \"360\" in path:\n"
+            "            llffhold = 8\n"
+            "        if llffhold:\n"
+            "            cam_names = [cam_extrinsics[cam_id].name for cam_id in cam_extrinsics]\n"
+            "            cam_names = sorted(cam_names)\n"
+            "            test_cam_names_list = [name for idx, name in enumerate(cam_names) if idx % llffhold == 0]\n"
+            "        else:\n"
+            "            with open(os.path.join(path, \"sparse/0\", \"test.txt\"), 'r') as file:\n"
+            "                test_cam_names_list = [line.strip() for line in file]\n"
+            "    else:\n"
+            "        test_cam_names_list = []\n"
+            "    return test_cam_names_list\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gs_dir = Path(tmpdir)
+            (gs_dir / "scene").mkdir()
+            reader = gs_dir / "scene" / "dataset_readers.py"
+            reader.write_text(modern_code, encoding="utf-8")
+
+            self.assertTrue(patch_gaussian_splatting_reader(gs_dir))
+            self.assertFalse(patch_gaussian_splatting_reader(gs_dir))
+
+            ns = {}
+            exec(reader.read_text(encoding="utf-8"), ns)
+
+            class _Extr:
+                def __init__(self, name):
+                    self.name = name
+
+            extr = {i: _Extr(f"frame_{i:04d}.png") for i in range(16)}
+            data_dir = gs_dir / "undist"
+            data_dir.mkdir()
+
+            # Without test_filenames.txt -> falls back to llffhold=8 (0, 8)
+            te_fallback = ns["split_modern"](extr, True, str(data_dir))
+            self.assertEqual(te_fallback, ["frame_0000.png", "frame_0008.png"])
+
+            # With test_filenames.txt -> uses exact common test list
+            (data_dir / "test_filenames.txt").write_text("frame_0003.png\nframe_0011.png\n", encoding="utf-8")
+            te_common = ns["split_modern"](extr, True, str(data_dir))
+            self.assertEqual(te_common, ["frame_0003.png", "frame_0011.png"])
+
+    def test_patch_diff_gaussian_rasterization_for_modern_cuda(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dgr = Path(tmpdir)
+            cr = dgr / "cuda_rasterizer"
+            cr.mkdir()
+            (cr / "rasterizer_impl.h").write_text("#pragma once\n#include <iostream>\n", encoding="utf-8")
+            (cr / "forward.h").write_text("#ifndef FORWARD_H_INCLUDED\n#define FORWARD_H_INCLUDED\n", encoding="utf-8")
+            (cr / "backward.h").write_text("#ifndef BACKWARD_H_INCLUDED\n#define BACKWARD_H_INCLUDED\n", encoding="utf-8")
+            (dgr / "rasterize_points.cu").write_text(
+                "float* a = t.contiguous().data<float>();\n"
+                "int* b = r.contiguous().data<int>();\n"
+                "bool* c = p.contiguous().data<bool>();\n"
+                "float* d = s.contiguous().data_ptr<float>();\n",
+                encoding="utf-8",
+            )
+
+            self.assertTrue(patch_diff_gaussian_rasterization_for_modern_cuda(dgr))
+            self.assertFalse(patch_diff_gaussian_rasterization_for_modern_cuda(dgr))
+
+            for hname in ("rasterizer_impl.h", "forward.h", "backward.h"):
+                self.assertIn("#include <cstdint>", (cr / hname).read_text(encoding="utf-8"))
+
+            cu_text = (dgr / "rasterize_points.cu").read_text(encoding="utf-8")
+            self.assertNotIn(".data<", cu_text)
+            self.assertIn(".data_ptr<float>()", cu_text)
+            self.assertIn(".data_ptr<int>()", cu_text)
+            self.assertIn(".data_ptr<bool>()", cu_text)
 
     def test_update_run_manifest_and_generate_tables_with_downstream_metrics(self):
         with tempfile.TemporaryDirectory() as tmpdir:
