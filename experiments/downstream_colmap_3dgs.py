@@ -312,6 +312,30 @@ def _query_gpu_peak_mb() -> Optional[float]:
         return None
 
 
+def _query_gpu_total_mb() -> Optional[float]:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        vals = [float(x.strip()) for x in out.splitlines() if x.strip()]
+        return max(vals) if vals else None
+    except Exception:
+        return None
+
+
+def resolve_data_device(data_device: str = "auto", total_vram_mb: Optional[float] = None) -> str:
+    """Select 3DGS `--data_device`: use `cpu` on <=24 GB GPUs (L4/T4) to prevent OOM."""
+    mode = data_device.strip().lower()
+    if mode in ("cpu", "cuda"):
+        return mode
+    vram = total_vram_mb if total_vram_mb is not None else _query_gpu_total_mb()
+    if vram is None or vram < 32000.0:
+        return "cpu"
+    return "cuda"
+
+
 def _colmap_cmd(base_args: Sequence[str], use_xvfb: bool) -> List[str]:
     if use_xvfb and shutil.which("xvfb-run"):
         return ["xvfb-run", "-a", *base_args]
@@ -364,19 +388,22 @@ def run_colmap_and_register_test(
     logs: List[str] = []
     total_time = 0.0
     gpu_flag = "1" if use_gpu else "0"
-    use_xvfb = False
+    use_xvfb = bool(shutil.which("xvfb-run") and not os.environ.get("DISPLAY"))
 
-    # Step 1: feature_extractor (retry on CPU + xvfb if headless GPU fails)
+    # Step 1: feature_extractor (use xvfb-run on headless hosts so GPU SIFT works; fallback to CPU if needed)
     rc, out, dt = _run_cmd(
-        [
-            "colmap", "feature_extractor",
-            "--database_path", str(db_path),
-            "--image_path", str(train_dir),
-            "--ImageReader.single_camera", "1",
-            "--ImageReader.camera_model", "PINHOLE",
-            "--SiftExtraction.use_gpu", gpu_flag,
-            "--SiftExtraction.max_num_features", "8192",
-        ],
+        _colmap_cmd(
+            [
+                "colmap", "feature_extractor",
+                "--database_path", str(db_path),
+                "--image_path", str(train_dir),
+                "--ImageReader.single_camera", "1",
+                "--ImageReader.camera_model", "PINHOLE",
+                "--SiftExtraction.use_gpu", gpu_flag,
+                "--SiftExtraction.max_num_features", "8192",
+            ],
+            use_xvfb=use_xvfb,
+        ),
         timeout_s=colmap_timeout_s,
     )
     total_time += dt
@@ -590,6 +617,7 @@ def run_3dgs_train_and_eval(
     undistorted_dir: Path,
     gs_out_dir: Path,
     iterations: int = 30000,
+    data_device: str = "auto",
     timeout_s: int = 3600,
 ) -> Tuple[Dict[str, Any], str]:
     """Run official 3DGS train.py, render.py (--skip_train), and metrics.py."""
@@ -598,6 +626,7 @@ def run_3dgs_train_and_eval(
         shutil.rmtree(gs_out_dir)
     gs_out_dir.mkdir(parents=True, exist_ok=True)
 
+    resolved_data_device = resolve_data_device(data_device)
     logs: List[str] = []
     total_time = 0.0
     test_iters = sorted({min(7000, iterations), iterations})
@@ -606,6 +635,7 @@ def run_3dgs_train_and_eval(
         "-s", str(undistorted_dir),
         "-m", str(gs_out_dir),
         "--eval",
+        "--data_device", resolved_data_device,
         "--iterations", str(iterations),
         "--test_iterations", *[str(it) for it in test_iters],
         "--save_iterations", str(iterations),
@@ -613,13 +643,14 @@ def run_3dgs_train_and_eval(
     rc, out, dt = _run_cmd(train_cmd, cwd=gs_repo_dir, timeout_s=timeout_s)
     total_time += dt
     peak_vram = _query_gpu_peak_mb()
-    logs.append(f"=== 3DGS train.py (rc={rc}, {dt:.2f}s) ===\n{out}")
+    logs.append(f"=== 3DGS train.py (data_device={resolved_data_device}, rc={rc}, {dt:.2f}s) ===\n{out}")
     if rc != 0:
         return {
             "success": False,
             "failure_code": "3dgs_train_failed",
             "gs_wall_time_s": round(total_time, 4),
             "gs_peak_vram_mb": peak_vram,
+            "data_device": resolved_data_device,
             "test_metrics": {},
         }, "\n".join(logs)
 
@@ -636,6 +667,7 @@ def run_3dgs_train_and_eval(
             "failure_code": "3dgs_render_failed",
             "gs_wall_time_s": round(total_time, 4),
             "gs_peak_vram_mb": peak_vram,
+            "data_device": resolved_data_device,
             "test_metrics": {},
         }, "\n".join(logs)
 
@@ -653,6 +685,7 @@ def run_3dgs_train_and_eval(
             "failure_code": "3dgs_metrics_failed",
             "gs_wall_time_s": round(total_time, 4),
             "gs_peak_vram_mb": peak_vram,
+            "data_device": resolved_data_device,
             "test_metrics": {},
         }, "\n".join(logs)
 
@@ -674,6 +707,7 @@ def run_3dgs_train_and_eval(
         "failure_code": None,
         "gs_wall_time_s": round(total_time, 4),
         "gs_peak_vram_mb": peak_vram,
+        "data_device": resolved_data_device,
         "iterations": iterations,
         "test_metrics": test_metrics,
     }, "\n".join(logs)
@@ -761,8 +795,10 @@ def process_scene_downstream(
     work_root: Path,
     drive_sync_root: Optional[Path] = None,
     iterations: int = 30000,
+    data_device: str = "auto",
     use_gpu: bool = True,
     skip_completed: bool = True,
+    retry_failed: bool = False,
     cleanup_work: bool = True,
     only_runs: Optional[Sequence[str]] = None,
 ) -> List[str]:
@@ -771,26 +807,29 @@ def process_scene_downstream(
     split_path = evidence_root / index_obj["splits"][scene]["path"]
     split_manifest = json.loads(split_path.read_text(encoding="utf-8"))
 
+    eligible_runs: List[Tuple[str, Dict[str, Any]]] = [
+        (run_id, meta)
+        for run_id, meta in sorted(index_obj["runs"].items())
+        if run_id.startswith(f"{scene}/") and (not only_runs or run_id in only_runs)
+    ]
+    total_runs = len(eligible_runs)
     completed: List[str] = []
-    for run_id, meta in sorted(index_obj["runs"].items()):
-        if not run_id.startswith(f"{scene}/"):
-            continue
-        if only_runs and run_id not in only_runs:
-            continue
 
+    for idx, (run_id, meta) in enumerate(eligible_runs, start=1):
         man = json.loads((evidence_root / meta["manifest_path"]).read_text(encoding="utf-8"))
         met = json.loads((evidence_root / man["artifacts"]["metrics"]["path"]).read_text(encoding="utf-8"))
         ds_prev = met.get("downstream_colmap_3dgs", {})
 
-        if skip_completed and ds_prev.get("executed"):
-            print(f"[SKIP] {run_id} already executed (success={ds_prev.get('success')})")
+        already_done = bool(ds_prev.get("executed")) and (bool(ds_prev.get("success")) or not retry_failed)
+        if skip_completed and already_done:
+            print(f"[SKIP {idx}/{total_runs}] {run_id} already executed (success={ds_prev.get('success')})")
             continue
 
         if man["status"] == "infeasible":
-            print(f"[SKIP] {run_id} is selection-infeasible ({man.get('failure_code')})")
+            print(f"[SKIP {idx}/{total_runs}] {run_id} is selection-infeasible ({man.get('failure_code')})")
             continue
 
-        print(f"[RUN ] {run_id} (K={man['counts']['selected_frames']})")
+        print(f"[RUN  {idx}/{total_runs}] {run_id} (K={man['counts']['selected_frames']})")
         run_work = work_root / run_id.replace("/", "__")
         colmap_res, colmap_log = run_colmap_and_register_test(
             frame_dir=frame_dir,
@@ -821,6 +860,7 @@ def process_scene_downstream(
                 undistorted_dir=Path(colmap_res["undistorted_dir"]),
                 gs_out_dir=gs_out_dir,
                 iterations=iterations,
+                data_device=data_device,
             )
             downstream_payload = {
                 "executed": True,
@@ -834,6 +874,7 @@ def process_scene_downstream(
                 "colmap_wall_time_s": colmap_res["colmap_wall_time_s"],
                 "gs_wall_time_s": gs_res["gs_wall_time_s"],
                 "gs_peak_vram_mb": gs_res["gs_peak_vram_mb"],
+                "data_device": gs_res.get("data_device"),
                 "iterations": iterations,
                 "test_metrics": gs_res["test_metrics"],
             }
@@ -852,8 +893,10 @@ def process_scene_downstream(
             shutil.rmtree(run_work)
 
         print(
-            f"[DONE] {run_id}: success={downstream_payload['success']} "
+            f"[DONE {idx}/{total_runs}] {run_id}: success={downstream_payload['success']} "
             f"reg={downstream_payload['registered_frames']} "
+            f"colmap={downstream_payload['colmap_wall_time_s']}s "
+            f"gs={downstream_payload['gs_wall_time_s']}s "
             f"psnr={downstream_payload['test_metrics'].get('psnr')}"
         )
 
@@ -869,8 +912,10 @@ def main() -> None:
     parser.add_argument("--work-root", type=Path, default=Path("/content/local_work/runs"))
     parser.add_argument("--drive-sync-root", type=Path, default=None)
     parser.add_argument("--iterations", type=int, default=30000)
+    parser.add_argument("--data-device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--cpu-colmap", action="store_true")
     parser.add_argument("--no-skip-completed", action="store_true")
+    parser.add_argument("--retry-failed", action="store_true")
     parser.add_argument("--keep-work", action="store_true")
     parser.add_argument("--only-runs", type=str, default=None)
     args = parser.parse_args()
@@ -884,8 +929,10 @@ def main() -> None:
         work_root=args.work_root,
         drive_sync_root=args.drive_sync_root,
         iterations=args.iterations,
+        data_device=args.data_device,
         use_gpu=not args.cpu_colmap,
         skip_completed=not args.no_skip_completed,
+        retry_failed=args.retry_failed,
         cleanup_work=not args.keep_work,
         only_runs=only_runs,
     )

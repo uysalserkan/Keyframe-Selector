@@ -25,6 +25,7 @@ from experiments.downstream_colmap_3dgs import (
     inspect_colmap_sparse_dir,
     patch_diff_gaussian_rasterization_for_modern_cuda,
     patch_gaussian_splatting_reader,
+    resolve_data_device,
     update_run_manifest_and_index,
 )
 from experiments.generate_latex_tables import generate_all_tables
@@ -272,6 +273,13 @@ class TestProtocolRunnerM3(unittest.TestCase):
             self.assertIn(".data_ptr<float>()", cu_text)
             self.assertIn(".data_ptr<int>()", cu_text)
             self.assertIn(".data_ptr<bool>()", cu_text)
+
+    def test_resolve_data_device_auto_and_explicit(self):
+        self.assertEqual(resolve_data_device("cpu", total_vram_mb=80000), "cpu")
+        self.assertEqual(resolve_data_device("cuda", total_vram_mb=16000), "cuda")
+        self.assertEqual(resolve_data_device("auto", total_vram_mb=23034), "cpu")
+        self.assertEqual(resolve_data_device("auto", total_vram_mb=15360), "cpu")
+        self.assertEqual(resolve_data_device("auto", total_vram_mb=40960), "cuda")
 
     def test_update_run_manifest_and_generate_tables_with_downstream_metrics(self):
         with tempfile.TemporaryDirectory() as tmpdir:
