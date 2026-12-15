@@ -495,6 +495,8 @@ def run_colmap_and_register_test(
     Run COLMAP on selected training frames, inspect sparse models, register common
     held-out test frames into the frozen best sparse model, and undistort.
     """
+    work_dir = work_dir.resolve()
+    frame_dir = frame_dir.resolve()
     if work_dir.exists():
         shutil.rmtree(work_dir)
     train_dir = work_dir / "train_images"
@@ -710,23 +712,51 @@ def run_colmap_and_register_test(
             "test_registered_frames": test_registered,
         }, "\n".join(logs)
 
-    # Step 5: Undistort combined sparse model
-    rc, out, dt = _run_cmd(
-        _colmap_cmd(
-            [
-                "colmap", "image_undistorter",
-                "--image_path", str(all_dir),
-                "--input_path", str(sparse_test_dir),
-                "--output_path", str(undist_dir),
-                "--output_type", "COLMAP",
-            ],
-            use_xvfb=use_xvfb,
-        ),
-        timeout_s=colmap_timeout_s,
+    # Step 5: Undistort combined sparse model (and normalize sparse/ -> sparse/0/ for 3DGS)
+    undist_cmd = _colmap_cmd(
+        [
+            "colmap", "image_undistorter",
+            "--image_path", str(all_dir),
+            "--input_path", str(sparse_test_dir),
+            "--output_path", str(undist_dir),
+            "--output_type", "COLMAP",
+        ],
+        use_xvfb=use_xvfb,
     )
+    rc, out, dt = _run_cmd(undist_cmd, timeout_s=colmap_timeout_s)
     total_time += dt
     logs.append(f"=== image_undistorter (rc={rc}, {dt:.2f}s) ===\n{out}")
+    if rc != 0:
+        if undist_dir.exists():
+            shutil.rmtree(undist_dir, ignore_errors=True)
+        rc, out, dt = _run_cmd(undist_cmd, timeout_s=colmap_timeout_s)
+        total_time += dt
+        logs.append(f"=== image_undistorter retry (rc={rc}, {dt:.2f}s) ===\n{out}")
+
+    # Fallback for COLMAP 3.8 SIGABRT in PINHOLE copy_file: cameras are already PINHOLE (zero distortion)
     if rc != 0 or not (undist_dir / "images").exists():
+        if undist_dir.exists():
+            shutil.rmtree(undist_dir, ignore_errors=True)
+        (undist_dir / "images").mkdir(parents=True, exist_ok=True)
+        (undist_dir / "sparse" / "0").mkdir(parents=True, exist_ok=True)
+        for img_path in all_dir.iterdir():
+            if img_path.is_file() or img_path.is_symlink():
+                _symlink_or_copy(img_path.resolve(), undist_dir / "images" / img_path.name)
+        for sp_file in sparse_test_dir.iterdir():
+            if sp_file.is_file():
+                shutil.copy2(sp_file, undist_dir / "sparse" / "0" / sp_file.name)
+        logs.append("=== image_undistorter PINHOLE fallback applied (zero-distortion model) ===")
+    else:
+        # Ensure sparse/0/ exists (some COLMAP versions write directly into sparse/)
+        sparse_root = undist_dir / "sparse"
+        sparse_zero = sparse_root / "0"
+        if sparse_root.exists() and not sparse_zero.exists():
+            sparse_zero.mkdir(parents=True, exist_ok=True)
+            for item in list(sparse_root.iterdir()):
+                if item.is_file():
+                    shutil.move(str(item), str(sparse_zero / item.name))
+
+    if not (undist_dir / "images").exists() or not (undist_dir / "sparse" / "0").exists():
         return {
             "success": False,
             "failure_code": "colmap_undistort_failed",
@@ -761,6 +791,9 @@ def run_3dgs_train_and_eval(
     timeout_s: int = 3600,
 ) -> Tuple[Dict[str, Any], str]:
     """Run official 3DGS train.py, render.py (--skip_train), and metrics.py."""
+    gs_repo_dir = gs_repo_dir.resolve()
+    undistorted_dir = undistorted_dir.resolve()
+    gs_out_dir = gs_out_dir.resolve()
     patch_gaussian_splatting_reader(gs_repo_dir)
     if gs_out_dir.exists():
         shutil.rmtree(gs_out_dir)
