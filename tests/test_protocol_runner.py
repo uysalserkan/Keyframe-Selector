@@ -22,6 +22,8 @@ import cv2
 import numpy as np
 
 from experiments.downstream_colmap_3dgs import (
+    detect_colmap_gpu_flags,
+    detect_cuda_arch_list,
     inspect_colmap_sparse_dir,
     patch_diff_gaussian_rasterization_for_modern_cuda,
     patch_gaussian_splatting_reader,
@@ -280,6 +282,20 @@ class TestProtocolRunnerM3(unittest.TestCase):
         self.assertEqual(resolve_data_device("auto", total_vram_mb=23034), "cpu")
         self.assertEqual(resolve_data_device("auto", total_vram_mb=15360), "cpu")
         self.assertEqual(resolve_data_device("auto", total_vram_mb=40960), "cuda")
+
+    def test_detect_colmap_gpu_flags_v3_and_v4(self):
+        self.assertEqual(
+            detect_colmap_gpu_flags("  --FeatureExtraction.use_gpu arg (=1)\n"),
+            ("--FeatureExtraction.use_gpu", "--FeatureMatching.use_gpu"),
+        )
+        self.assertEqual(
+            detect_colmap_gpu_flags("  --SiftExtraction.use_gpu arg (=1)\n"),
+            ("--SiftExtraction.use_gpu", "--SiftMatching.use_gpu"),
+        )
+
+    def test_detect_cuda_arch_list_blackwell_and_ada(self):
+        self.assertEqual(detect_cuda_arch_list((12, 0)), "12.0")
+        self.assertEqual(detect_cuda_arch_list((8, 9)), "8.9")
 
     def test_update_run_manifest_and_generate_tables_with_downstream_metrics(self):
         with tempfile.TemporaryDirectory() as tmpdir:

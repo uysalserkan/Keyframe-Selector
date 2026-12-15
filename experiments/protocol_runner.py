@@ -272,13 +272,21 @@ def extract_features_dinov2(
     from PIL import Image
     from transformers import AutoImageProcessor, AutoModel
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
+
     processor = AutoImageProcessor.from_pretrained(model_id)
     model = AutoModel.from_pretrained(model_id).to(device)
     model.eval()
 
     all_feats: List[NDArray[np.float64]] = []
-    with torch.no_grad():
+    with torch.inference_mode():
         for start in range(0, len(frames_bgr), batch_size):
             batch_imgs = [
                 Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB))

@@ -326,7 +326,7 @@ def _query_gpu_total_mb() -> Optional[float]:
 
 
 def resolve_data_device(data_device: str = "auto", total_vram_mb: Optional[float] = None) -> str:
-    """Select 3DGS `--data_device`: use `cpu` on <=24 GB GPUs (L4/T4) to prevent OOM."""
+    """Select 3DGS `--data_device`: use `cpu` on <=24 GB GPUs (L4/T4/RTX 5070 Ti 16GB) to prevent OOM."""
     mode = data_device.strip().lower()
     if mode in ("cpu", "cuda"):
         return mode
@@ -336,10 +336,108 @@ def resolve_data_device(data_device: str = "auto", total_vram_mb: Optional[float
     return "cuda"
 
 
+def detect_cuda_arch_list(capability: Optional[Tuple[int, int]] = None) -> Optional[str]:
+    """
+    Return native `TORCH_CUDA_ARCH_LIST` string (e.g. '12.0' for RTX 5070 Ti Blackwell,
+    '8.9' for L4/RTX 4090 Ada) to avoid PTX JIT overhead during CUDA extension compilation.
+    """
+    if capability is not None:
+        return f"{capability[0]}.{capability[1]}"
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability(0)
+            return f"{major}.{minor}"
+    except Exception:
+        pass
+    return None
+
+
+def build_3dgs_submodules_for_current_gpu(gs_repo_dir: Path, use_uv: bool = True) -> Dict[str, Any]:
+    """
+    Idempotently patch `gaussian-splatting` (`dataset_readers.py` and `diff-gaussian-rasterization`)
+    and compile/install `diff-gaussian-rasterization`, `simple-knn`, and `fused-ssim` into the
+    active Python environment (using `uv pip` when available) with native `TORCH_CUDA_ARCH_LIST`.
+    """
+    reader_patched = patch_gaussian_splatting_reader(gs_repo_dir)
+    dgr_dir = gs_repo_dir / "submodules" / "diff-gaussian-rasterization"
+    dgr_patched = patch_diff_gaussian_rasterization_for_modern_cuda(dgr_dir)
+
+    build_env = os.environ.copy()
+    arch_list = build_env.get("TORCH_CUDA_ARCH_LIST") or detect_cuda_arch_list()
+    if arch_list:
+        build_env["TORCH_CUDA_ARCH_LIST"] = arch_list
+    build_env.setdefault("MAX_JOBS", str(min(8, os.cpu_count() or 4)))
+
+    uv_bin = shutil.which("uv") if use_uv else None
+    installed: List[str] = []
+    for sub_name in ("diff-gaussian-rasterization", "simple-knn", "fused-ssim"):
+        sub_dir = gs_repo_dir / "submodules" / sub_name
+        if not sub_dir.exists():
+            continue
+        for stale in ("build", f"{sub_name.replace('-', '_')}.egg-info"):
+            stale_path = sub_dir / stale
+            if stale_path.exists():
+                shutil.rmtree(stale_path)
+
+        if uv_bin:
+            cmd = [
+                uv_bin, "pip", "install",
+                "--python", sys.executable,
+                "--no-build-isolation",
+                "--no-deps",
+                str(sub_dir),
+            ]
+        else:
+            cmd = [
+                sys.executable, "-m", "pip", "install",
+                "--no-build-isolation",
+                "--no-deps",
+                str(sub_dir),
+            ]
+        rc, out, dt = _run_cmd(cmd, env=build_env, timeout_s=1800)
+        if rc != 0:
+            raise RuntimeError(f"Failed building {sub_name} (rc={rc}, {dt:.1f}s):\n{out}")
+        installed.append(sub_name)
+
+    return {
+        "reader_patched": reader_patched,
+        "dgr_patched": dgr_patched,
+        "torch_cuda_arch_list": build_env.get("TORCH_CUDA_ARCH_LIST"),
+        "max_jobs": build_env.get("MAX_JOBS"),
+        "installer": "uv" if uv_bin else "pip",
+        "installed_submodules": installed,
+    }
+
+
 def _colmap_cmd(base_args: Sequence[str], use_xvfb: bool) -> List[str]:
     if use_xvfb and shutil.which("xvfb-run"):
         return ["xvfb-run", "-a", *base_args]
     return list(base_args)
+
+
+def detect_colmap_gpu_flags(help_text: Optional[str] = None) -> Tuple[str, str]:
+    """
+    Detect COLMAP 4.x (`--FeatureExtraction.use_gpu` / `--FeatureMatching.use_gpu`)
+    vs COLMAP 3.x (`--SiftExtraction.use_gpu` / `--SiftMatching.use_gpu`).
+    """
+    if help_text is None:
+        try:
+            proc = subprocess.run(
+                ["colmap", "feature_extractor", "--help"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=15,
+            )
+            help_text = proc.stdout or ""
+        except Exception:
+            help_text = ""
+
+    if "--FeatureExtraction.use_gpu" in help_text:
+        return "--FeatureExtraction.use_gpu", "--FeatureMatching.use_gpu"
+    return "--SiftExtraction.use_gpu", "--SiftMatching.use_gpu"
 
 
 def run_colmap_and_register_test(
@@ -389,6 +487,7 @@ def run_colmap_and_register_test(
     total_time = 0.0
     gpu_flag = "1" if use_gpu else "0"
     use_xvfb = bool(shutil.which("xvfb-run") and not os.environ.get("DISPLAY"))
+    extract_gpu_flag, match_gpu_flag = detect_colmap_gpu_flags()
 
     # Step 1: feature_extractor (use xvfb-run on headless hosts so GPU SIFT works; fallback to CPU if needed)
     rc, out, dt = _run_cmd(
@@ -399,7 +498,7 @@ def run_colmap_and_register_test(
                 "--image_path", str(train_dir),
                 "--ImageReader.single_camera", "1",
                 "--ImageReader.camera_model", "PINHOLE",
-                "--SiftExtraction.use_gpu", gpu_flag,
+                extract_gpu_flag, gpu_flag,
                 "--SiftExtraction.max_num_features", "8192",
             ],
             use_xvfb=use_xvfb,
@@ -421,7 +520,7 @@ def run_colmap_and_register_test(
                     "--image_path", str(train_dir),
                     "--ImageReader.single_camera", "1",
                     "--ImageReader.camera_model", "PINHOLE",
-                    "--SiftExtraction.use_gpu", "0",
+                    extract_gpu_flag, "0",
                     "--SiftExtraction.max_num_features", "8192",
                 ],
                 use_xvfb=True,
@@ -447,7 +546,7 @@ def run_colmap_and_register_test(
             [
                 "colmap", "exhaustive_matcher",
                 "--database_path", str(db_path),
-                "--SiftMatching.use_gpu", gpu_flag,
+                match_gpu_flag, gpu_flag,
             ],
             use_xvfb=use_xvfb,
         ),
@@ -517,7 +616,7 @@ def run_colmap_and_register_test(
                 "--image_list_path", str(test_list_path),
                 "--ImageReader.single_camera", "1",
                 "--ImageReader.camera_model", "PINHOLE",
-                "--SiftExtraction.use_gpu", gpu_flag,
+                extract_gpu_flag, gpu_flag,
                 "--SiftExtraction.max_num_features", "8192",
             ],
             use_xvfb=use_xvfb,
@@ -532,7 +631,7 @@ def run_colmap_and_register_test(
             [
                 "colmap", "exhaustive_matcher",
                 "--database_path", str(db_eval_path),
-                "--SiftMatching.use_gpu", gpu_flag,
+                match_gpu_flag, gpu_flag,
             ],
             use_xvfb=use_xvfb,
         ),
@@ -905,9 +1004,10 @@ def process_scene_downstream(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="AKFS Group 3 downstream COLMAP + 3DGS runner")
-    parser.add_argument("--evidence-root", required=True, type=Path)
-    parser.add_argument("--frame-dir", required=True, type=Path)
-    parser.add_argument("--scene", required=True, type=str)
+    parser.add_argument("--setup-3dgs", action="store_true", help="Patch & compile 3DGS CUDA submodules for the active GPU using uv/pip")
+    parser.add_argument("--evidence-root", type=Path, default=None)
+    parser.add_argument("--frame-dir", type=Path, default=None)
+    parser.add_argument("--scene", type=str, default=None)
     parser.add_argument("--gs-repo", required=True, type=Path)
     parser.add_argument("--work-root", type=Path, default=Path("/content/local_work/runs"))
     parser.add_argument("--drive-sync-root", type=Path, default=None)
@@ -919,6 +1019,14 @@ def main() -> None:
     parser.add_argument("--keep-work", action="store_true")
     parser.add_argument("--only-runs", type=str, default=None)
     args = parser.parse_args()
+
+    if args.setup_3dgs:
+        summary = build_3dgs_submodules_for_current_gpu(args.gs_repo)
+        print(json.dumps(summary, indent=2))
+        return
+
+    if not args.evidence_root or not args.frame_dir or not args.scene:
+        parser.error("--evidence-root, --frame-dir, and --scene are required unless --setup-3dgs is passed.")
 
     only_runs = [r.strip() for r in args.only_runs.split(",") if r.strip()] if args.only_runs else None
     process_scene_downstream(

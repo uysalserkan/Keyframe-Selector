@@ -301,9 +301,10 @@ class DINOv3TemporalEncoder:
                 for k in inputs:
                     inputs[k] = inputs[k].to(self.device)
                 
-                # Mixed precision inference on CUDA
+                # Mixed precision inference on CUDA (prefer native BF16 on Blackwell/Ada/Ampere)
                 if self.config.use_fp16 and self.device == "cuda":
-                    with torch.autocast(device_type="cuda", dtype=torch.float16):
+                    amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+                    with torch.autocast(device_type="cuda", dtype=amp_dtype):
                         outputs = self.model(**inputs)
                 else:
                     outputs = self.model(**inputs)

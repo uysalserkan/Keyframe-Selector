@@ -1,0 +1,102 @@
+[project]
+name = "keyframe-selector"
+version = "0.1.0"
+description = "Temporal-aware CLIP + DPP keyframe selection from videos"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    # Core deep learning (CUDA 13.0)
+    # On Linux/Windows, torch/torchvision resolve to the CUDA 13.0 (cu130) wheels from
+    # the dedicated PyTorch index (see [tool.uv.sources] and [[tool.uv.index]] below).
+    # On macOS, PyTorch publishes no CUDA builds, so PyPI (CPU/MPS) wheels are used.
+    # When compiling CUDA extensions (e.g. 3DGS submodules), set CUDA_HOME to the same
+    # major CUDA so nvcc matches torch.version.cuda (e.g. export CUDA_HOME=/usr/local/cuda-13.0).
+    "torch>=2.0.0",
+    "torchvision>=0.15.0",
+
+    # Image and video processing
+    "opencv-python>=4.8.0",
+    "pillow>=10.0.0",
+    "scikit-image>=0.21.0",
+
+    # Numerical and scientific computing
+    "numpy>=1.24.0",
+    "scipy>=1.11.0",
+    "scikit-learn>=1.3.0",
+
+    # CLIP model (for encoder_backend="clip"); not on PyPI, installed from GitHub
+    "clip",
+
+    # DINOv3/DINOv2 model support (for encoder_backend="dinov3")
+    # Uses Hugging Face Transformers with safe loading (no trust_remote_code)
+    "transformers>=4.35.0",
+    "safetensors>=0.4.0",
+
+    # DPP sampling
+    "dppy>=0.3.2",
+
+    # GPU-accelerated K-means (optional, for selector.kmeans_use_gpu)
+    "torch-kmeans>=0.2.0",
+
+    # Progress bars and utilities
+    "tqdm>=4.66.0",
+
+    # Configuration
+    "pyyaml>=6.0",
+
+    # For RAFT optical flow
+    "einops>=0.6.0",
+
+    # Downstream 3D Gaussian Splatting I/O and perceptual metrics
+    "plyfile>=1.0.3",
+    "lpips>=0.1.4",
+]
+
+[project.optional-dependencies]
+# Build tools required to compile 3DGS CUDA C++/nvcc extensions
+# (diff-gaussian-rasterization, simple-knn, fused-ssim) inside a uv venv
+# with `--no-build-isolation`: enable with `uv sync --extra gs3d`
+gs3d = [
+    "ninja>=1.11.1",
+    "setuptools>=68.0.0",
+    "wheel>=0.43.0",
+]
+
+# GPU video decoding (enable with: uv sync --extra video)
+# Note: decord wheels lag behind new CPython releases; on unsupported versions
+# this may need to build from source.
+video = [
+    "decord>=0.6.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-cov>=4.1.0",
+]
+
+# Optional: GPU HDBSCAN via RAPIDS requires a separate conda install:
+#   conda install -c rapidsai cuml
+
+[tool.uv]
+# Flat-layout repo: scripts run from the checkout root, so keyframe_selection is
+# imported via sys.path and the project itself is not built/installed as a package.
+package = false
+
+[tool.uv.sources]
+# CLIP is only published as a GitHub repository.
+clip = { git = "https://github.com/openai/CLIP.git" }
+# PyTorch publishes CUDA 13.0 wheels on a dedicated index. Gate it to Linux/Windows;
+# macOS falls back to PyPI (PyTorch does not publish CUDA builds for macOS).
+torch = [
+    { index = "pytorch-cu130", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+torchvision = [
+    { index = "pytorch-cu130", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true

@@ -13,30 +13,38 @@ A research-grade implementation for intelligent keyframe selection from videos u
 
 ## Installation
 
+This project is managed with [uv](https://docs.astral.sh/uv/).
+
 ```bash
+# Install uv (if you don't have it)
+curl -LsSf https://astral.sh/uv/install.sh | sh   # macOS/Linux
+# or: pip install uv
+
 # Clone the repository
 git clone <repo-url>
 cd keyframe-selection-with-clip
 
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-
-# Install dependencies
-pip install -r requirements.txt
+# Create the virtual environment and install all dependencies.
+# Python is managed by uv too; the pinned version lives in .python-version.
+uv sync
 ```
+
+`uv sync` creates a `.venv` in the repo root and installs exactly the versions
+pinned in `uv.lock` (dev/test tools included by default). Run project commands
+through `uv run` so they always use that environment:
+
+```bash
+uv run python run_pipeline.py --help
+```
+
+Optional GPU video decoding: `uv sync --extra video` (installs `decord`).
 
 ### GPU stack (CUDA 13)
 
-This project targets **CUDA 13.x** (documented here as **13.0** / `cu130`) for PyTorch and for compiling CUDA extensions (e.g. Gaussian splatting–style submodules). Use a **recent PyTorch** build that ships CUDA 13 wheels—see [PyTorch Get Started](https://pytorch.org/get-started/locally/) if the command below changes.
+This project targets **CUDA 13.x** (documented here as **13.0** / `cu130`) for PyTorch and for compiling CUDA extensions (e.g. Gaussian splatting–style submodules). The cu130 setup is **declared in `pyproject.toml`**: the `pytorch-cu130` index is wired into `[[tool.uv.index]]` / `[tool.uv.sources]` and gated to Linux/Windows, so a plain `uv sync` automatically installs **CUDA 13.0 builds of `torch`/`torchvision`** on those platforms. On macOS (PyTorch publishes no CUDA builds there) uv falls back to the PyPI CPU/MPS wheels.
 
 1. **Install the CUDA 13.0 toolkit** from NVIDIA so `nvcc --version` reports 13.0 (toolkit path is often `/usr/local/cuda-13.0`). Your **display driver** must be new enough for that toolkit.
-2. **Install PyTorch built for cu130** (instead of the default CPU wheel):
-
-   ```bash
-   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
-   ```
-
+2. **Run `uv sync`** — no extra flags or index URLs are needed; `uv.lock` already pins the cu130 wheels for Linux/Windows.
 3. **Before building extensions**, point the compiler at the same toolkit:
 
    ```bash
@@ -44,9 +52,7 @@ This project targets **CUDA 13.x** (documented here as **13.0** / `cu130`) for P
    export PATH="$CUDA_HOME/bin:$PATH"
    ```
 
-   With conda, install **`pytorch-cuda`** from the `pytorch` and `nvidia` channels with a version that matches CUDA 13 (e.g. `13.0` if offered).
-
-**Note:** CUDA 13 builds of PyTorch target **newer GPUs** only (e.g. Turing and later on many Linux builds). Older GPUs may need an older CUDA/PyTorch pair from the same install page.
+**Note:** CUDA 13 builds of PyTorch target **newer GPUs** only (e.g. Turing and later on many Linux builds). Older GPUs may need an older CUDA/PyTorch pair — change the index in `pyproject.toml` (e.g. `cu126`) and re-run `uv lock`.
 
 ## Quick Start
 
@@ -54,16 +60,16 @@ This project targets **CUDA 13.x** (documented here as **13.0** / `cu130`) for P
 
 ```bash
 # From pre-extracted frames
-python run_pipeline.py --frames ./frames --output ./output
+uv run python run_pipeline.py --frames ./frames --output ./output
 
 # From video file
-python run_pipeline.py --video video.mp4 --output ./output
+uv run python run_pipeline.py --video video.mp4 --output ./output
 
 # With custom settings
-python run_pipeline.py --frames ./frames -k 15 --model ViT-B/32 --no-temporal
+uv run python run_pipeline.py --frames ./frames -k 15 --model ViT-B/32 --no-temporal
 
 # Using config file
-python run_pipeline.py --config config.example.yaml
+uv run python run_pipeline.py --config config.example.yaml
 ```
 
 ### Python API
@@ -156,23 +162,23 @@ Disable specific components for ablation:
 
 ```bash
 # Disable temporal encoding
-python run_pipeline.py --frames ./frames --no-temporal
+uv run python run_pipeline.py --frames ./frames --no-temporal
 
 # Disable entropy-based K (use fixed K)
-python run_pipeline.py --frames ./frames -k 10 --no-entropy-k
+uv run python run_pipeline.py --frames ./frames -k 10 --no-entropy-k
 
 # Disable temporal kernel in DPP
-python run_pipeline.py --frames ./frames --no-temporal-kernel
+uv run python run_pipeline.py --frames ./frames --no-temporal-kernel
 
 # Enable motion features
-python run_pipeline.py --frames ./frames --enable-motion
+uv run python run_pipeline.py --frames ./frames --enable-motion
 ```
 
 ## Baseline Comparison
 
 ```bash
 # Run baseline experiments
-python experiments/baselines.py --frame-dir ./frames -k 10 --output results.json
+uv run python experiments/baselines.py --frame-dir ./frames -k 10 --output results.json
 ```
 
 This compares:
@@ -186,11 +192,33 @@ This compares:
 
 ```bash
 # Run all tests
-pytest tests/ -v
+uv run pytest tests/ -v
 
 # Run with coverage
-pytest tests/ --cov=keyframe_selection --cov-report=html
+uv run pytest tests/ --cov=keyframe_selection --cov-report=html
 ```
+
+## Dependency management (uv)
+
+The dependency source of truth is `pyproject.toml` + `uv.lock`.
+`requirements.txt` is a **generated**, pip-compatible export of the lockfile
+(useful for Colab/Docker); regenerate it after changing dependencies — do not
+edit it by hand.
+
+```bash
+uv add <pkg>            # Add a runtime dependency
+uv add --dev <pkg>       # Add a dev/test dependency
+uv remove <pkg>          # Remove a dependency
+uv lock --upgrade        # Re-resolve to the latest compatible versions
+uv sync                  # Install exactly what the lockfile pins
+uv export --no-hashes --no-emit-project --emit-index-url -o requirements.txt  # Regenerate the pip export
+```
+
+Notes:
+
+- CLIP is not published on PyPI; it is pinned to a GitHub commit via `[tool.uv.sources]` in `pyproject.toml`.
+- The CUDA 13.0 PyTorch index is configured in `[[tool.uv.index]]` and only applies on Linux/Windows; macOS resolves `torch` from PyPI.
+- Optional extras (e.g. GPU video decoding) are installed with `uv sync --extra video`.
 
 ## Project Structure
 
@@ -213,8 +241,10 @@ keyframe-selection-with-clip/
 │   └── baselines.py            # Baseline comparisons
 ├── tests/                       # Unit tests
 ├── run_pipeline.py             # CLI entry point
-├── config.example.yaml         # Example configuration
-└── requirements.txt
+├── config.example.yaml        # Example configuration
+├── pyproject.toml             # uv project: dependencies, PyTorch cu130 index, dev group
+├── uv.lock                    # Pinned cross-platform lockfile (commit this)
+└── .python-version            # Python version uv uses for the venv
 ```
 
 ## Citation
