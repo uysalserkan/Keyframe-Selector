@@ -365,6 +365,47 @@ def build_3dgs_submodules_for_current_gpu(gs_repo_dir: Path, use_uv: bool = True
     dgr_patched = patch_diff_gaussian_rasterization_for_modern_cuda(dgr_dir)
 
     build_env = os.environ.copy()
+    try:
+        import torch
+
+        torch_cuda = getattr(torch.version, "cuda", None)
+    except Exception:
+        torch_cuda = None
+
+    def _nvcc_release(nvcc_path: str) -> Optional[str]:
+        try:
+            out = subprocess.check_output([nvcc_path, "--version"], stderr=subprocess.STDOUT, text=True, timeout=10)
+            m = re.search(r"release\s+(\d+\.\d+)", out)
+            return m.group(1) if m else None
+        except Exception:
+            return None
+
+    # Auto-locate matching CUDA toolkit (e.g. /usr/local/cuda-13.0) when system PATH has an older nvcc (e.g. 12.0)
+    if torch_cuda:
+        major = torch_cuda.split(".")[0]
+        cur_nvcc = shutil.which("nvcc", path=build_env.get("PATH"))
+        cur_rel = _nvcc_release(cur_nvcc) if cur_nvcc else None
+        if cur_rel != torch_cuda:
+            candidates = [
+                Path(f"/usr/local/cuda-{torch_cuda}"),
+                Path(f"/usr/local/cuda-{major}"),
+                Path("/usr/local/cuda"),
+            ]
+            for cand in candidates:
+                nvcc_bin = cand / "bin" / "nvcc"
+                if nvcc_bin.exists() and _nvcc_release(str(nvcc_bin)) == torch_cuda:
+                    build_env["CUDA_HOME"] = str(cand)
+                    build_env["PATH"] = f"{cand / 'bin'}:{build_env.get('PATH', '')}"
+                    cur_rel = torch_cuda
+                    break
+        if cur_rel is not None and not cur_rel.startswith(f"{major}."):
+            raise RuntimeError(
+                f"Detected nvcc CUDA {cur_rel}, but PyTorch requires CUDA {torch_cuda} "
+                f"(RTX 5070 Ti Blackwell sm_120 also requires CUDA 12.8+/13.0).\n"
+                f"Install cuda-toolkit-{major}-0 and set CUDA_HOME=/usr/local/cuda-{torch_cuda}, "
+                f"then re-run `--setup-3dgs`."
+            )
+
     arch_list = build_env.get("TORCH_CUDA_ARCH_LIST") or detect_cuda_arch_list()
     if arch_list:
         build_env["TORCH_CUDA_ARCH_LIST"] = arch_list

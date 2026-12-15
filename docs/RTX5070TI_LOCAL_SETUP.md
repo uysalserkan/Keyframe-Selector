@@ -19,12 +19,18 @@ Bu rehber, **NVIDIA GeForce RTX 5070 Ti** (Blackwell `sm_120`, 16 GB GDDR7) üze
 ## 2. Adım 1 — Sistem Önkoşulları (Linux / Windows)
 
 1. **NVIDIA Sürücüsü:** RTX 5070 Ti için güncel Blackwell sürücüsü (`>= 570.x`).
-2. **CUDA 13.0 Toolkit:** `nvcc --version` çıktısı `13.0` göstermeli (`torch 2.14.1+cu130` ile aynı major sürüm).
-   - **Linux:**
+2. **CUDA 13.0 Toolkit:** `nvcc --version` çıktısı `13.0` göstermeli (`torch 2.14.1+cu130` ile aynı major sürüm). Ubuntu/WSL2 varsayılan `apt install nvidia-cuda-toolkit` paketi CUDA 12.0 kurar ve `sm_120` derleyemez; WSL2 Ubuntu'da resmi CUDA 13.0 toolkit kurulumu için:
+   - **Linux / WSL2 Ubuntu:**
      ```bash
+     wget https://developer.download.nvidia.com/compute/cuda/repos/wsl-ubuntu/x86_64/cuda-keyring_1.1-1_all.deb
+     sudo dpkg -i cuda-keyring_1.1-1_all.deb
+     sudo apt-get update
+     sudo apt-get install -y cuda-toolkit-13-0
+
      export CUDA_HOME=/usr/local/cuda-13.0
      export PATH="$CUDA_HOME/bin:$PATH"
      export LD_LIBRARY_PATH="$CUDA_HOME/lib64:$LD_LIBRARY_PATH"
+     nvcc --version
      ```
    - **Windows (PowerShell):** Visual Studio Build Tools (C++ workload) kurulu olmalı ve:
      ```powershell
