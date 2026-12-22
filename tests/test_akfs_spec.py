@@ -389,6 +389,7 @@ class TestOpenCVGeometryAndPipelineIntegration(unittest.TestCase):
             cfg.save_intermediate = True
             pipeline = KeyframeSelectionPipeline(cfg)
             pipeline._image_encoder = _MockEncoder()  # type: ignore[assignment]
+            cv2.setRNGSeed(0)
             res = pipeline.run(frame_dir=frames_dir, output_dir=out_dir)
 
             self.assertTrue(res.keyframes.feasible)
@@ -396,6 +397,7 @@ class TestOpenCVGeometryAndPipelineIntegration(unittest.TestCase):
             cands, _ = select_adaptive_candidates(res.frame_batch.images, source_fps=None)  # type: ignore[union-attr]
             X_ref = l2_normalize_features(raw_feats[: len(cands)].astype(np.float32))
             _, dt_ref, _, _ = compute_temporal_change_signal(X_ref)
+            cv2.setRNGSeed(0)
             pair_scores = [
                 compute_pair_geometry_score(
                     res.frame_batch.images[j],  # type: ignore[union-attr]
