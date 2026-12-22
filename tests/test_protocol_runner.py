@@ -21,12 +21,16 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from experiments.build_qualitative_panel import build_panel, parse_key_value_arg
 from experiments.downstream_colmap_3dgs import (
+    build_arg_parser,
     detect_colmap_gpu_flags,
     detect_cuda_arch_list,
+    export_qualitative_renders,
     inspect_colmap_sparse_dir,
     patch_diff_gaussian_rasterization_for_modern_cuda,
     patch_gaussian_splatting_reader,
+    read_colmap_image_names,
     resolve_data_device,
     update_run_manifest_and_index,
 )
@@ -347,6 +351,202 @@ class TestProtocolRunnerM3(unittest.TestCase):
             self.assertIn("0.021", fixed_tex)
             self.assertIn("45.2", eff_tex)
             self.assertIn("360.0", eff_tex)
+
+    def test_read_colmap_image_names_bin_and_txt(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+
+            # Binary images.bin with 2 images (including 2D point payloads)
+            bin_path = tmp / "images.bin"
+            with bin_path.open("wb") as f:
+                f.write(struct.pack("<Q", 2))
+                for img_id, name, npts in ((1, "images/frame_0010.jpg", 2), (2, "frame_0002.jpg", 1)):
+                    f.write(struct.pack("<I4d3dI", img_id, 1.0, 0.0, 0.0, 0.0, 0.1, 0.2, 0.3, 1))
+                    f.write(name.encode("utf-8") + b"\x00")
+                    f.write(struct.pack("<Q", npts))
+                    for p in range(npts):
+                        f.write(struct.pack("<ddq", float(p), float(p + 1), -1))
+
+            self.assertEqual(read_colmap_image_names(bin_path), ["frame_0010.jpg", "frame_0002.jpg"])
+
+            txt_path = tmp / "images.txt"
+            txt_path.write_text(
+                "# Image list with two lines of data per image\n"
+                "1 1 0 0 0 0 0 0 1 sub/frame_0008.jpg\n"
+                "10.0 20.0 -1\n"
+                "2 1 0 0 0 0 0 0 1 frame_0000.jpg\n"
+                "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(read_colmap_image_names(txt_path), ["frame_0008.jpg", "frame_0000.jpg"])
+
+    def test_export_qualitative_renders_aligns_sorted_test_cameras(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            undist = tmp / "undistorted"
+            sparse0 = undist / "sparse" / "0"
+            sparse0.mkdir(parents=True)
+            # 5 held-out frames requested, only 3 registered in unsorted COLMAP order
+            (undist / "test_filenames.txt").write_text(
+                "frame_0000.jpg\nframe_0008.jpg\nframe_0016.jpg\nframe_0024.jpg\nframe_0032.jpg\n",
+                encoding="utf-8",
+            )
+            # images.bin has 2 training frames + 3 test frames out of order
+            with (sparse0 / "images.bin").open("wb") as f:
+                entries = [
+                    (1, "frame_0024.jpg"),
+                    (2, "frame_0001.jpg"),  # training frame
+                    (3, "frame_0000.jpg"),
+                    (4, "frame_0005.jpg"),  # training frame
+                    (5, "frame_0016.jpg"),
+                ]
+                f.write(struct.pack("<Q", len(entries)))
+                for img_id, fname in entries:
+                    f.write(struct.pack("<I4d3dI", img_id, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1))
+                    f.write(fname.encode("utf-8") + b"\x00")
+                    f.write(struct.pack("<Q", 0))
+
+            gs_out = tmp / "gs_out"
+            renders_dir = gs_out / "test" / "ours_30000" / "renders"
+            gt_dir = gs_out / "test" / "ours_30000" / "gt"
+            renders_dir.mkdir(parents=True)
+            gt_dir.mkdir(parents=True)
+
+            # Sorted registered test stems: frame_0000, frame_0016, frame_0024 -> 00000.png, 00001.png, 00002.png
+            for idx, diff in enumerate((0, 10, 20)):
+                gt_img = np.full((16, 16, 3), 100, dtype=np.uint8)
+                ren_img = np.full((16, 16, 3), 100 + diff, dtype=np.uint8)
+                cv2.imwrite(str(gt_dir / f"{idx:05d}.png"), gt_img)
+                cv2.imwrite(str(renders_dir / f"{idx:05d}.png"), ren_img)
+
+            (gs_out / "results.json").write_text(json.dumps({"ours_30000": {"PSNR": 25.0}}), encoding="utf-8")
+            (gs_out / "per_view.json").write_text(
+                json.dumps(
+                    {
+                        "ours_30000": {
+                            "PSNR": {"00000.png": 40.0, "00001.png": 28.1, "00002.png": 22.1},
+                            "SSIM": {"00000.png": 0.99, "00001.png": 0.91, "00002.png": 0.80},
+                            "LPIPS": {"00000.png": 0.01, "00001.png": 0.12, "00002.png": 0.25},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            export_dir = tmp / "exported"
+            idx_payload = export_qualitative_renders(
+                gs_out_dir=gs_out,
+                undistorted_dir=undist,
+                export_dir=export_dir,
+                iteration=30000,
+            )
+            self.assertTrue(idx_payload["aligned"])
+            self.assertEqual(idx_payload["render_count"], 3)
+            self.assertEqual(
+                [v["source_filename"] for v in idx_payload["views"]],
+                ["frame_0000.jpg", "frame_0016.jpg", "frame_0024.jpg"],
+            )
+            self.assertAlmostEqual(idx_payload["views"][1]["psnr"], 28.1, places=3)
+            self.assertAlmostEqual(idx_payload["views"][1]["ssim"], 0.91, places=3)
+            self.assertAlmostEqual(idx_payload["views"][1]["lpips"], 0.12, places=3)
+            self.assertAlmostEqual(idx_payload["views"][1]["l1"], 10.0 / 255.0, places=4)
+            self.assertTrue((export_dir / "view_index.json").exists())
+            self.assertTrue((export_dir / "renders" / "00001.png").exists())
+            self.assertTrue((export_dir / "gt" / "00001.png").exists())
+
+    def test_build_qualitative_panel_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            renders_root = tmp / "renders_root"
+            methods = ("uniform", "fixed_dpp", "geometry_baseline", "proposed")
+            scenes = ("Horse", "Lighthouse")
+
+            for scene in scenes:
+                for m_idx, method in enumerate(methods):
+                    run_dir = renders_root / scene / method / "adaptive_matched" / "42"
+                    (run_dir / "renders").mkdir(parents=True)
+                    (run_dir / "gt").mkdir(parents=True)
+                    # geometry_baseline drops frame_0000.jpg; all share frame_0008.jpg and frame_0016.jpg
+                    srcs = (
+                        ["frame_0008.jpg", "frame_0016.jpg"]
+                        if method == "geometry_baseline"
+                        else ["frame_0000.jpg", "frame_0008.jpg", "frame_0016.jpg"]
+                    )
+                    views = []
+                    for r_idx, src in enumerate(srcs):
+                        fname = f"{r_idx:05d}.png"
+                        gt_img = np.full((24, 32, 3), 120, dtype=np.uint8)
+                        ren_img = np.full((24, 32, 3), 120 + (m_idx * 3), dtype=np.uint8)
+                        cv2.imwrite(str(run_dir / "gt" / fname), gt_img)
+                        cv2.imwrite(str(run_dir / "renders" / fname), ren_img)
+                        # Make frame_0016.jpg have highest spread with proposed near top
+                        if src == "frame_0016.jpg":
+                            psnr = {"uniform": 24.0, "fixed_dpp": 23.0, "geometry_baseline": 15.0, "proposed": 26.5}[method]
+                        else:
+                            psnr = 21.0 + m_idx * 0.2
+                        views.append(
+                            {
+                                "render_index": r_idx,
+                                "render_filename": fname,
+                                "source_filename": src,
+                                "psnr": psnr,
+                                "ssim": 0.85,
+                                "lpips": 0.15,
+                                "l1": 0.03 + 0.01 * m_idx,
+                            }
+                        )
+                    (run_dir / "view_index.json").write_text(
+                        json.dumps(
+                            {
+                                "iteration": 30000,
+                                "aligned": True,
+                                "render_count": len(views),
+                                "registered_test_count": len(views),
+                                "views": views,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+
+            out_pdf = tmp / "out" / "qual.pdf"
+            out_png = tmp / "out" / "qual.png"
+            out_prov = tmp / "out" / "prov.json"
+            prov = build_panel(
+                renders_root=renders_root,
+                scenes=scenes,
+                methods=methods,
+                budget="adaptive_matched",
+                seed=42,
+                budget_labels=parse_key_value_arg("Horse=K=51,Lighthouse=K=46"),
+                output_pdf=out_pdf,
+                output_preview=out_png,
+                output_provenance=out_prov,
+            )
+            self.assertTrue(out_pdf.exists() and out_pdf.stat().st_size > 1000)
+            self.assertTrue(out_png.exists() and out_png.stat().st_size > 1000)
+            self.assertTrue(out_prov.exists())
+            self.assertEqual(prov["selected"]["Horse"]["source_filename"], "frame_0016.jpg")
+            self.assertEqual(prov["selected"]["Lighthouse"]["source_filename"], "frame_0016.jpg")
+            self.assertEqual(set(prov["selected"]["Horse"]["methods"].keys()), set(methods))
+
+    def test_downstream_arg_parser_flags(self):
+        parser = build_arg_parser()
+        args = parser.parse_args(
+            [
+                "--evidence-root", "evidence_v2",
+                "--frame-dir", "raws/playground",
+                "--scene", "Playground",
+                "--gs-repo", "../gaussian-splatting",
+                "--colmap-timeout", "2400",
+                "--gs-timeout", "7200",
+                "--export-renders-dir", "qualitative_renders",
+                "--skip-manifest-update",
+            ]
+        )
+        self.assertEqual(args.colmap_timeout, 2400)
+        self.assertEqual(args.gs_timeout, 7200)
+        self.assertEqual(args.export_renders_dir, Path("qualitative_renders"))
+        self.assertTrue(args.skip_manifest_update)
 
 
 if __name__ == "__main__":

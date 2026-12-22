@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -203,6 +204,46 @@ def read_colmap_images_bin_count(images_path: Path) -> int:
     return 0
 
 
+def read_colmap_image_names(images_path: Path) -> List[str]:
+    """Return registered image basenames in COLMAP `images.bin` or `images.txt` order."""
+    if images_path.name == "images.bin" and images_path.exists():
+        names: List[str] = []
+        with images_path.open("rb") as f:
+            header = f.read(8)
+            if len(header) < 8:
+                return []
+            num_images = int(struct.unpack("<Q", header)[0])
+            for _ in range(num_images):
+                if len(f.read(64)) < 64:
+                    break
+                name_bytes = bytearray()
+                while True:
+                    ch = f.read(1)
+                    if not ch or ch == b"\x00":
+                        break
+                    name_bytes.extend(ch)
+                names.append(os.path.basename(name_bytes.decode("utf-8", errors="replace")))
+                pts_hdr = f.read(8)
+                if len(pts_hdr) < 8:
+                    break
+                num_pts2d = int(struct.unpack("<Q", pts_hdr)[0])
+                f.seek(num_pts2d * 24, os.SEEK_CUR)
+        return names
+    if images_path.name == "images.txt" and images_path.exists():
+        lines = [
+            ln.strip()
+            for ln in images_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        names = []
+        for ln in lines[0::2]:
+            parts = ln.split(None, 9)
+            if len(parts) >= 10:
+                names.append(os.path.basename(parts[9].strip()))
+        return names
+    return []
+
+
 def inspect_colmap_sparse_dir(sparse_dir: Path) -> Dict[str, Any]:
     """Inspect numbered COLMAP sparse submodels (`0`, `1`, ...) and pick the largest."""
     if not sparse_dir.exists():
@@ -260,6 +301,113 @@ def compute_test_l1(gs_out_dir: Path, iteration: int = 30000) -> Optional[float]
         l1_vals.append(float(np.mean(diff)))
 
     return float(np.mean(l1_vals)) if l1_vals else None
+
+
+def export_qualitative_renders(
+    *,
+    gs_out_dir: Path,
+    undistorted_dir: Path,
+    export_dir: Path,
+    iteration: int = 30000,
+) -> Dict[str, Any]:
+    """Export held-out renders, GT frames, per-view metrics, and sorted COLMAP source filename mapping."""
+    renders_dir = gs_out_dir / "test" / f"ours_{iteration}" / "renders"
+    gt_dir = gs_out_dir / "test" / f"ours_{iteration}" / "gt"
+    if not renders_dir.exists() or not gt_dir.exists():
+        raise FileNotFoundError(f"Missing 3DGS test renders or GT directory under {gs_out_dir / 'test'}")
+
+    test_list_path = undistorted_dir / "test_filenames.txt"
+    raw_names: set[str] = set()
+    raw_stems: set[str] = set()
+    if test_list_path.exists():
+        raw_names = {ln.strip() for ln in test_list_path.read_text(encoding="utf-8").splitlines() if ln.strip()}
+        raw_stems = {os.path.splitext(n)[0] for n in raw_names}
+
+    sparse_0 = undistorted_dir / "sparse" / "0"
+    reg_names = read_colmap_image_names(sparse_0 / "images.bin")
+    if not reg_names:
+        reg_names = read_colmap_image_names(sparse_0 / "images.txt")
+
+    matched_test_names = [
+        name
+        for name in reg_names
+        if (name in raw_names) or (os.path.splitext(name)[0] in raw_stems)
+    ]
+    # Matches official gaussian-splatting `readColmapCameras`: sort camera infos by `image_name` (stem).
+    sorted_reg_test = sorted(matched_test_names, key=lambda n: os.path.splitext(n)[0])
+
+    per_view_data: Dict[str, Dict[str, float]] = {}
+    per_view_src = gs_out_dir / "per_view.json"
+    if per_view_src.exists():
+        pv_raw = json.loads(per_view_src.read_text(encoding="utf-8"))
+        pv_key = f"ours_{iteration}"
+        if pv_key not in pv_raw and pv_raw:
+            pv_key = next(iter(pv_raw.keys()))
+        if isinstance(pv_raw.get(pv_key), dict):
+            per_view_data = pv_raw[pv_key]
+
+    dst_renders = export_dir / "renders"
+    dst_gt = export_dir / "gt"
+    dst_renders.mkdir(parents=True, exist_ok=True)
+    dst_gt.mkdir(parents=True, exist_ok=True)
+
+    for extra_name in ("results.json", "per_view.json"):
+        extra_src = gs_out_dir / extra_name
+        if extra_src.exists():
+            shutil.copy2(extra_src, export_dir / extra_name)
+
+    render_files = sorted(renders_dir.glob("*.png"))
+    aligned = bool(render_files) and (len(sorted_reg_test) == len(render_files))
+
+    pv_psnr = per_view_data.get("PSNR", {}) if isinstance(per_view_data.get("PSNR"), dict) else {}
+    pv_ssim = per_view_data.get("SSIM", {}) if isinstance(per_view_data.get("SSIM"), dict) else {}
+    pv_lpips = per_view_data.get("LPIPS", {}) if isinstance(per_view_data.get("LPIPS"), dict) else {}
+
+    views: List[Dict[str, Any]] = []
+    for idx, r_path in enumerate(render_files):
+        g_path = gt_dir / r_path.name
+        shutil.copy2(r_path, dst_renders / r_path.name)
+        if g_path.exists():
+            shutil.copy2(g_path, dst_gt / g_path.name)
+
+        l1_val: Optional[float] = None
+        computed_psnr: Optional[float] = None
+        if g_path.exists():
+            r_img = cv2.imread(str(r_path), cv2.IMREAD_COLOR)
+            g_img = cv2.imread(str(g_path), cv2.IMREAD_COLOR)
+            if r_img is not None and g_img is not None and r_img.shape == g_img.shape:
+                r_f = r_img.astype(np.float32) / 255.0
+                g_f = g_img.astype(np.float32) / 255.0
+                diff = np.abs(r_f - g_f)
+                l1_val = float(np.mean(diff))
+                mse = float(np.mean(diff * diff))
+                computed_psnr = 99.0 if mse <= 1e-12 else float(-10.0 * math.log10(mse))
+
+        psnr_val = float(pv_psnr[r_path.name]) if r_path.name in pv_psnr else computed_psnr
+        ssim_val = float(pv_ssim[r_path.name]) if r_path.name in pv_ssim else None
+        lpips_val = float(pv_lpips[r_path.name]) if r_path.name in pv_lpips else None
+
+        views.append(
+            {
+                "render_index": idx,
+                "render_filename": r_path.name,
+                "source_filename": sorted_reg_test[idx] if aligned else None,
+                "psnr": round(psnr_val, 4) if psnr_val is not None else None,
+                "ssim": round(ssim_val, 4) if ssim_val is not None else None,
+                "lpips": round(lpips_val, 4) if lpips_val is not None else None,
+                "l1": round(l1_val, 5) if l1_val is not None else None,
+            }
+        )
+
+    payload: Dict[str, Any] = {
+        "iteration": iteration,
+        "aligned": aligned,
+        "render_count": len(render_files),
+        "registered_test_count": len(sorted_reg_test),
+        "views": views,
+    }
+    (export_dir / "view_index.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return payload
 
 
 def _run_cmd(
@@ -974,6 +1122,10 @@ def process_scene_downstream(
     retry_failed: bool = False,
     cleanup_work: bool = True,
     only_runs: Optional[Sequence[str]] = None,
+    colmap_timeout_s: int = 1800,
+    gs_timeout_s: int = 3600,
+    export_renders_dir: Optional[Path] = None,
+    skip_manifest_update: bool = False,
 ) -> List[str]:
     """Execute COLMAP + 3DGS sequentially for all eligible runs of `scene`."""
     index_obj = json.loads((evidence_root / "evidence-index.json").read_text(encoding="utf-8"))
@@ -1010,6 +1162,7 @@ def process_scene_downstream(
             selected_source_ids=man["selected_source_frame_ids"],
             work_dir=run_work,
             use_gpu=use_gpu,
+            colmap_timeout_s=colmap_timeout_s,
         )
 
         gs_log: Optional[str] = None
@@ -1034,7 +1187,15 @@ def process_scene_downstream(
                 gs_out_dir=gs_out_dir,
                 iterations=iterations,
                 data_device=data_device,
+                timeout_s=gs_timeout_s,
             )
+            if gs_res["success"] and export_renders_dir is not None:
+                export_qualitative_renders(
+                    gs_out_dir=gs_out_dir,
+                    undistorted_dir=Path(colmap_res["undistorted_dir"]),
+                    export_dir=export_renders_dir / man["scene"] / man["method"] / man["budget_label"] / str(man["seed"]),
+                    iteration=iterations,
+                )
             downstream_payload = {
                 "executed": True,
                 "success": gs_res["success"],
@@ -1052,16 +1213,19 @@ def process_scene_downstream(
                 "test_metrics": gs_res["test_metrics"],
             }
 
-        update_run_manifest_and_index(
-            evidence_root=evidence_root,
-            run_id=run_id,
-            downstream_result=downstream_payload,
-            colmap_log=colmap_log,
-            gs_log=gs_log,
-        )
-        completed.append(run_id)
-        if drive_sync_root is not None:
-            sync_evidence_to_drive(evidence_root, drive_sync_root)
+        if not skip_manifest_update:
+            update_run_manifest_and_index(
+                evidence_root=evidence_root,
+                run_id=run_id,
+                downstream_result=downstream_payload,
+                colmap_log=colmap_log,
+                gs_log=gs_log,
+            )
+            completed.append(run_id)
+            if drive_sync_root is not None:
+                sync_evidence_to_drive(evidence_root, drive_sync_root)
+        else:
+            completed.append(run_id)
         if cleanup_work and run_work.exists():
             shutil.rmtree(run_work)
 
@@ -1076,7 +1240,7 @@ def process_scene_downstream(
     return completed
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="AKFS Group 3 downstream COLMAP + 3DGS runner")
     parser.add_argument("--setup-3dgs", action="store_true", help="Patch & compile 3DGS CUDA submodules for the active GPU using uv/pip")
     parser.add_argument("--evidence-root", type=Path, default=None)
@@ -1092,6 +1256,15 @@ def main() -> None:
     parser.add_argument("--retry-failed", action="store_true")
     parser.add_argument("--keep-work", action="store_true")
     parser.add_argument("--only-runs", type=str, default=None)
+    parser.add_argument("--colmap-timeout", type=int, default=1800, help="Timeout in seconds for each COLMAP subprocess call")
+    parser.add_argument("--gs-timeout", type=int, default=3600, help="Timeout in seconds for each 3DGS subprocess call")
+    parser.add_argument("--export-renders-dir", type=Path, default=None, help="Directory to save test renders, GT frames, and view_index.json")
+    parser.add_argument("--skip-manifest-update", action="store_true", help="Do not overwrite evidence_root manifests, metrics, logs, or index")
+    return parser
+
+
+def main() -> None:
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     if args.setup_3dgs:
@@ -1117,6 +1290,10 @@ def main() -> None:
         retry_failed=args.retry_failed,
         cleanup_work=not args.keep_work,
         only_runs=only_runs,
+        colmap_timeout_s=args.colmap_timeout,
+        gs_timeout_s=args.gs_timeout,
+        export_renders_dir=args.export_renders_dir,
+        skip_manifest_update=args.skip_manifest_update,
     )
 
 
