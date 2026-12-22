@@ -1,0 +1,80 @@
+# Frozen AKFS Method Specification Configuration (models.tex Section III)
+# Every parameter in this file matches the manuscript equations 1:1.
+
+spec_version: "akfs-spec-v1"
+pipeline_objective: "3d_reconstruction_sfm_3dgs"
+
+adaptive_sampling:
+  candidate_grid_fps: 25.0
+  hist_bins: 256
+  hist_normalization: "probability_l1"
+  hist_distance: "symmetric_chi_square"
+  hist_threshold: 0.25
+  reference_frame: "last_accepted_candidate"
+  always_include_first_and_last: true
+  fail_on_decode_error: true
+  epsilon: 1.0e-10
+
+visual_encoder:
+  model_id: "facebook/dinov2-base"
+  pooling: "cls"
+  resize_shorter_side: 224
+  center_crop: 224
+  interpolation: "bicubic"
+  batch_size: 32
+  l2_normalize: true
+  concatenate_timestamp: false
+
+temporal_change:
+  metric: "cosine_change"
+  delta_percentile: 85.0
+  use_ema_smoothing: false
+  use_sigmoid: false
+  min_non_change_run: 2
+  change_points_metadata_only: true
+
+geometry_validity:
+  detector: "ORB"
+  orb_max_keypoints: 500
+  downscale: 0.5
+  matcher: "BF_HAMMING"
+  lowe_ratio: 0.75
+  min_ratio_matches: 20
+  min_ransac_inliers: 8
+  ransac_model: "fundamental_matrix"
+  ransac_threshold_px: 1.0
+  ransac_confidence: 0.99
+  inlier_norm_cap: 100.0
+
+quality_score:
+  temporal_weight: 0.65
+  geometry_weight: 0.35
+  epsilon: 1.0e-10
+
+entropy_budget:
+  pca_components: 32
+  entropy_bins: 50
+  entropy_aggregation: "mean_marginal_normalized"
+  budget_geometry_weight: 0.35
+  k_min: 10
+  k_max: 200
+
+dpp_kernel:
+  visual_kernel: "rbf_median_heuristic"
+  temporal_kernel: "rbf_range_scaled"
+  temporal_rho: 0.25
+  fusion_method: "convex_combination"
+  visual_weight: 0.75
+  temporal_weight: 0.25
+  use_temporal_hadamard: false
+  psd_eig_tolerance: -1.0e-8
+  quality_scaling: "diagonal_sandwich"
+
+selector:
+  method: "quality_dpp_greedy_map"
+  min_gap: 3
+  enforce_gap_during_eligibility: true
+  tie_break_order: ["marginal_gain_desc", "quality_desc", "candidate_index_asc"]
+  fallback: "dp_gap_fill_lexicographic"
+  temporal_sort_post_selection_only: true
+  random_seed: 42
